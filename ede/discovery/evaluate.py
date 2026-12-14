@@ -295,6 +295,7 @@ def evaluate_discovery(
             "endpoint, so the REST extraction path does not apply as built. Review the captured definition and "
             "response structure, then approve an extraction method.",
             {"query_id": pivot_query["query_id"], "attribution": pivot_query["attribution"],
+             "response_state": pivot_query["response_attribution"]["state"],
              "response_message_order": pivot_query["response"].get("message_order"),
              "response_finished": pivot_query["response"].get("finished")},
         ))

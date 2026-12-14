@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 159 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
+Expected: `Ran 183 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -103,10 +103,10 @@ Connection check
 
 ## 5. Run discovery
 
-First update to the Phase 2B code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
+First update to the Phase 2C code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 159 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 183 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
@@ -139,12 +139,12 @@ Options:
 
 Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (not yet implemented).
 
-## Final command sequence (Phase 2B)
+## Final command sequence (Phase 2C)
 
 ```powershell
 cd <path-to>\ede_weekly_reporting_automation
 git pull                                                            # organization-approved repository only
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 159 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 183 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
 .\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
 # Only if needed:
@@ -214,7 +214,7 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 | `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
 | `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
 | Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
-| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (159 tests). |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (183 tests). |
 | `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
 | `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
 | `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |
@@ -231,6 +231,18 @@ The console section `Pivot2 WebSocket transport: <status>` reports the Breakdown
 | `PIVOT2_WEBSOCKET_QUERY_PROBABLE` | A pivot query shares fields with the Breakdown but differs from its definition (for example a different aggregation). `BREAKDOWN_WIDGET_NOT_OBSERVED` remains. Send the summary; do not change filters. |
 | `PIVOT2_QUERIES_NOT_ATTRIBUTED` | Pivot queries were seen, but none match the Breakdown definition. Send the summary. |
 | `PIVOT2_QUERY_NOT_OBSERVED` | No pivot query was seen. Check that the `/gateway/` WebSocket line shows `namespaces={'/pivot2': ...}`. If the Breakdown showed data but no query was seen, the dashboard may have served cached results; rerun once in a new PowerShell window. Do not clear `runtime\auth` for this. |
+
+Below the query, `Response attribution: <state>` reports whether the query's own response was matched (Phase 2C):
+
+| Response state | Meaning / action |
+|---|---|
+| `RESPONSE_ATTRIBUTED_COMPLETE` | The response was matched by its correlation id and finished. The report shows its message order and type structure (no values). Send the summary for review. |
+| `RESPONSE_ATTRIBUTED_INCOMPLETE` | Matched, but no `finish` message arrived before observation ended. Rerun with `EDE_FINAL_OBSERVATION_MS=15000`. |
+| `RESPONSE_ATTRIBUTED_ERROR` | Sisense returned an error message for the query. Send the summary. |
+| `RESPONSE_NOT_OBSERVED` | No response with the query's id was seen. Send the `Namespace /pivot2` line and the `Response chains` line. |
+| `RESPONSE_NOT_CORRELATABLE_QUERY_HAS_NO_ID` / `RESPONSE_AMBIGUOUS_*` | Responses cannot be tied safely to the query; nothing is assumed. Send the summary. |
+
+`Namespace /pivot2: {...}` counts messages per Socket.IO namespace. After Phase 2C, `received:event:other` should be absent or small on `/pivot2`; the pivot responses appear as `received:pivot_headers`, `received:pivot_data`, `received:pivot_finish`, and so on. `Plan years in ...` lists the year filter members per source; `EDE_EXPECTED_PLAN_YEAR` stays unset until the business scope is confirmed.
 
 `Pivot DOM structure before_widget_scroll / after_horizontal_scroll` lines show element counts and row/column index ranges inside the Breakdown pivot (no cell text). When the column index range moves after scrolling, the pivot renders columns on demand (virtualization). Send these lines with the summary.
 

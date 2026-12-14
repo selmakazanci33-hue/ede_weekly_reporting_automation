@@ -166,6 +166,8 @@ def _network_lines(traffic: Mapping[str, Any]) -> list[str]:
                      f"namespaces={ws.get('namespaces', {})}")
         if ws.get("categories"):
             lines.append(f"    Frame categories: {ws['categories']}")
+        for namespace, counts in (ws.get("namespace_categories") or {}).items():
+            lines.append(f"    Namespace {namespace}: {counts}")
     if "websocket_frames_after_stop" in network:
         lines.append(f"  WebSocket frames after stop (keep-alives expected): {network['websocket_frames_after_stop']}")
     return lines
@@ -193,10 +195,28 @@ def _pivot2_lines(pivot: Mapping[str, Any] | None) -> list[str]:
             lines.append(f"    Identifier field {usage['dim']}: {usage['usage']} (agg {usage.get('agg')}, "
                          f"consumer-level output: {usage['consumer_level_output']})")
         response = query.get("response", {})
+        attribution = query.get("response_attribution") or {}
+        lines.append(f"    Response attribution: {attribution.get('state')} "
+                     f"(headers={attribution.get('headers_observed')} "
+                     f"data-structure={attribution.get('data_structure_observed')} "
+                     f"grand-total-structure={attribution.get('grand_total_structure_observed')} "
+                     f"completion={attribution.get('completion_observed')} "
+                     f"unknown-types={attribution.get('unknown_message_types')})")
         lines.append(f"    Response: received={response.get('received')} order={response.get('message_order')} "
                      f"counts={response.get('message_types')} frames={response.get('frames')} "
                      f"bytes={response.get('bytes')} finished={response.get('finished')} "
-                     f"error={response.get('error_received')} (values not read)")
+                     f"error={response.get('error_received')} envelopes={response.get('envelopes')} "
+                     f"correlation-formats={response.get('correlation_formats')} (values not read)")
+        if query.get("selected_because"):
+            lines.append(f"    Selected: {query['selected_because']}")
+        for extra in query.get("additional_attributed_queries", []):
+            lines.append(f"    Also attributed: {extra['query_id']} {extra['attribution']} {extra['response_state']} "
+                         f"(definition identical: {extra['definition_identical_to_selected']})")
+    envelopes = pivot.get("response_envelopes")
+    if envelopes:
+        lines.append(f"  Response chains: {envelopes.get('chains_observed')} observed, "
+                     f"{envelopes.get('chains_without_matching_query')} without a matching query, "
+                     f"{envelopes.get('unknown_type_messages')} unknown-type messages")
     for other in pivot.get("other_queries", []):
         lines.append(f"  Other pivot2 query {other.get('query_id')}: {other.get('attribution')}, "
                      f"{other.get('item_count')} items, response {other.get('response', {}).get('message_order')}")
@@ -294,6 +314,8 @@ def summary_lines(report: Mapping[str, Any]) -> list[str]:
             lines.append(f"  - {flag['code']} [{flag['source']}] {flag.get('dim')}: {flag['detail']}")
         for diff in review.get("breakdown_vs_ede_details", []):
             lines.append(f"  - {diff['code']}: {diff['dim']} {diff.get('fields') or diff.get('present_in')}")
+        for source, years in (review.get("observed_plan_years") or {}).items():
+            lines.append(f"  Plan years in {source}: {years}")
         for entry in review.get("breakdown_dashboard_filter_inheritance", []):
             lines.append(f"  Dashboard filter {entry['dim']} -> Breakdown: {entry['status']}")
     blockers = report.get("blockers", [])

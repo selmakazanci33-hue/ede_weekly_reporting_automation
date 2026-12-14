@@ -117,6 +117,16 @@ def _years(entry: Mapping[str, Any]) -> list[str]:
     return sorted(found)
 
 
+def _observed_years(sources: Iterable[tuple[str, list[dict[str, Any]]]]) -> dict[str, list[str]]:
+    """Year filter members per source, for plan-year validation; nothing is compared or changed here."""
+    out: dict[str, list[str]] = {}
+    for name, entries in sources:
+        years = sorted({y for e in entries if not e["identifier_field"] and _is_year_filter(e) for y in _years(e)})
+        if years:
+            out[name] = years
+    return out
+
+
 def _is_permission_filter(entry: Mapping[str, Any]) -> bool:
     return "permission" in f"{entry.get('dim') or ''} {entry.get('title') or ''}".lower()
 
@@ -142,6 +152,10 @@ def _flags_for(entries: list[dict[str, Any]], source: str, rules: BusinessRules)
             if others:
                 flags.append({"code": "PERMISSION_STATUS_INCLUDES_NON_ACTIVE", "source": source, "dim": entry["dim"],
                               "detail": f"Members include {others} in addition to/instead of {expected}."})
+            if entry.get("exclude_members"):
+                flags.append({"code": "PERMISSION_FILTER_NESTED_EXCLUSION", "source": source, "dim": entry["dim"],
+                              "detail": f"The filter also excludes {entry['exclude_members']}; the effective "
+                                        "permission scope must be confirmed in Sisense."})
             if entry["turned_off"]:
                 flags.append({"code": "PERMISSION_FILTER_TURNED_OFF", "source": source, "dim": entry["dim"],
                               "detail": "The filter carries turnedOff=true (nested); confirm in Sisense whether it "
@@ -207,6 +221,10 @@ def review(*, breakdown_payload: Mapping[str, Any] | None, breakdown_definition:
         "dashboard_filters": dashboard,
         "ede_details_observed_jaql_filters": details_observed,
         "flags": flags,
+        "observed_plan_years": _observed_years(((observed_name, breakdown_observed),
+                                                ("breakdown_definition", breakdown_defined),
+                                                ("dashboard_definition", dashboard),
+                                                ("ede_details_observed_jaql", details_observed))),
         "breakdown_vs_ede_details": comparison,
         "note": "EDE Details filters are reported for comparison only and are not assumed to apply to the "
                 "Breakdown widget. No dashboard filter was changed.",

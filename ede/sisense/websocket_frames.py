@@ -11,7 +11,14 @@ never stored. The ``csrf`` event (its payload carries the XSRF token) and
 connect/open packets (they carry session ids) are classified without parsing
 their bodies. Category labels come from a fixed allowlist (``SAFE_CATEGORIES``);
 security events are labelled ``security_handshake`` and any other event name
-``event:other``, so no label is derived from frame content. The parsed pivot query (a client-sent JAQL) is returned to the
+``event:other``, so no label is derived from frame content.
+
+Response envelopes are recognised only inside the ``/pivot2`` namespace:
+``<type>-<correlation id>`` event names (the id is opaque: the dashboard may
+supply its own ``queryGuid`` instead of a UUID), the same name wrapped as a
+``{"eventName": ...}`` JSON string, Socket.IO binary events (attachment count
+only; attachment bytes are never decoded), and generic events whose payload
+carries a known type key and correlation key. Only those known keys are read. The parsed pivot query (a client-sent JAQL) is returned to the
 caller for in-memory evaluation only, like observed REST JAQL request bodies.
 """
 
@@ -35,6 +42,8 @@ SECURITY_HANDSHAKE = "security_handshake"
 KNOWN_EVENTS = frozenset({"listen", "register", "_registerEvent", "connect", "disconnect", "error",
                           "queryStart", "queryEnd", "queryError"})
 OTHER_EVENT = "event:other"
+PIVOT_NAMESPACE = "/pivot2"
+ROOT_NAMESPACE = "/"
 SAFE_CATEGORIES = frozenset(
     {f"engineio_{name}" for name in ENGINE_TYPES.values() if name != "message"}
     | {f"socketio_{name}" for name in ("connect", "disconnect", "connect_error", "binary_event", "binary_ack",
@@ -43,12 +52,20 @@ SAFE_CATEGORIES = frozenset(
     | {f"pivot_{name}" for name in PIVOT_MESSAGE_TYPES}
     | {f"event:{name}" for name in KNOWN_EVENTS}
 )
+ENVELOPES = frozenset({"event_name", "json_event_name", "payload_typed"})
+CORRELATION_FORMATS = frozenset({"uuid", "opaque"})
+CORRELATION_KEYS = ("queryGuid", "queryGUID", "guid", "queryId", "requestId", "subType")
+TYPE_KEYS = ("type", "messageType", "mType", "eventType")
+FRAME_KEYS = frozenset({"direction", "kind", "size", "category", "engine", "socket", "namespace", "ack_id", "guid",
+                        "t_ms", "path", "envelope", "correlation_format", "binary_attachments"})
 DIRECTIONS = ("sent", "received")
 MAX_SHAPE_DEPTH = 4
 MAX_SHAPE_KEYS = 25
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_PIVOT_RESPONSE = re.compile(r"^([A-Za-z]+)-(" + _UUID.pattern + r")$")
+_RESPONSE_NAME = re.compile(r"^([A-Za-z]{1,30})-([A-Za-z0-9][A-Za-z0-9_.:-]{3,127})$")
+_CORRELATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,127}$")
+_MASKED = re.compile(r"^id-[0-9a-f]{10}$")
 # Protocol-style key names only (lowercase camelCase); objects keyed by data members
 # (partner/issuer names, numbers) are counted as unlisted keys, never named.
 _SAFE_KEY = re.compile(r"^[a-z_][A-Za-z0-9_]{0,29}$")
@@ -60,22 +77,48 @@ def mask(value: Any) -> str:
     return "id-" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:10]
 
 
-def _event_category(name: Any) -> tuple[str, str | None]:
+def _correlation(raw: str) -> tuple[str, str]:
+    return mask(raw.lower()), "uuid" if _UUID.fullmatch(raw) else "opaque"
+
+
+def _event_category(name: Any, in_scope: bool = True, envelope: str = "event_name") -> tuple[str, dict[str, Any]]:
+    """(allowlisted category, extra structural info). Unknown names are never echoed."""
     if not isinstance(name, str):
-        return OTHER_EVENT, None
+        return OTHER_EVENT, {}
     if name.lower() in NEVER_PARSED_EVENTS:
-        return SECURITY_HANDSHAKE, None
-    if name == PIVOT_QUERY_EVENT:
-        return "pivot_query", None
-    match = _PIVOT_RESPONSE.match(name)
-    if match and match.group(1) in PIVOT_MESSAGE_TYPES:
-        return f"pivot_{match.group(1)}", mask(match.group(2).lower())
+        return SECURITY_HANDSHAKE, {}
     if name.startswith("{"):
+        if envelope != "event_name":
+            return OTHER_EVENT, {}
         try:
-            name = json.loads(name).get("eventName")
+            inner = json.loads(name).get("eventName")
         except (ValueError, AttributeError):
-            return OTHER_EVENT, None
-    return (f"event:{name}" if name in KNOWN_EVENTS else OTHER_EVENT), None
+            return OTHER_EVENT, {}
+        return _event_category(inner, in_scope, "json_event_name")
+    if name == PIVOT_QUERY_EVENT:
+        return "pivot_query", {}
+    match = _RESPONSE_NAME.match(name) if in_scope else None
+    if match:
+        guid, fmt = _correlation(match.group(2))
+        known = match.group(1) in PIVOT_MESSAGE_TYPES
+        # An unknown type keeps the generic label; only its masked id is kept, for correlation counts.
+        return (f"pivot_{match.group(1)}" if known else OTHER_EVENT), {"guid": guid, "correlation_format": fmt,
+                                                                        "envelope": envelope}
+    return (f"event:{name}" if name in KNOWN_EVENTS else OTHER_EVENT), {}
+
+
+def _typed_payload(argument: Any) -> tuple[str, dict[str, Any], Any] | None:
+    """A generic event whose payload names a known message type and a correlation id (known keys only)."""
+    payload = _json_object(argument)
+    if payload is None:
+        return None
+    kind = next((payload[k] for k in TYPE_KEYS if isinstance(payload.get(k), str)), None)
+    raw = next((payload[k] for k in CORRELATION_KEYS if isinstance(payload.get(k), str)), None)
+    if kind not in PIVOT_MESSAGE_TYPES or raw is None or not _CORRELATION_ID.match(raw):
+        return None
+    guid, fmt = _correlation(raw)
+    body = payload.get("data", payload.get("payload"))
+    return f"pivot_{kind}", {"guid": guid, "correlation_format": fmt, "envelope": "payload_typed"}, body
 
 
 def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
@@ -99,6 +142,11 @@ def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
         return info, None
     info["socket"] = SOCKET_TYPES[rest[0]]
     rest = rest[1:]
+    binary = info["socket"] in ("binary_event", "binary_ack")
+    attachments = re.match(r"(\d{1,4})-", rest) if binary else None
+    if attachments:
+        info["binary_attachments"] = int(attachments.group(1))
+        rest = rest[attachments.end():]
     if rest.startswith("/"):
         namespace, _, rest = rest.partition(",")
         info["namespace"] = namespace if _NAMESPACE.match(namespace) else "{namespace}"
@@ -109,8 +157,8 @@ def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
     if ack:
         info["ack_id"] = int(ack.group(0))
         rest = rest[ack.end():]
-    if info["socket"] in ("binary_event", "binary_ack"):
-        info["category"] = f"socketio_{info['socket']}"
+    if info["socket"] == "binary_ack":
+        info["category"] = "socketio_binary_ack"
         return info, None
     try:
         args = json.loads(rest) if rest else None
@@ -121,9 +169,10 @@ def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
         info["category"] = "socketio_ack"
         return info, None
     if not isinstance(args, list) or not args:
-        info["category"] = "socketio_event_without_name"
+        info["category"] = "socketio_binary_event" if binary else "socketio_event_without_name"
         return info, None
-    category, guid = _event_category(args[0])
+    in_scope = info.get("namespace") == PIVOT_NAMESPACE
+    category, extra = _event_category(args[0], in_scope)
     info["category"] = category
     if category == SECURITY_HANDSHAKE:
         return info, None
@@ -133,10 +182,14 @@ def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
         if query is None:
             return info, None
         if "queryGuid" in query:
-            info["guid"] = mask(str(query.pop("queryGuid")).lower())
+            info["guid"], info["correlation_format"] = _correlation(str(query.pop("queryGuid")))
         return info, query
-    if guid:
-        info["guid"] = guid
+    if category == OTHER_EVENT and in_scope and not extra:
+        typed = _typed_payload(argument)
+        if typed is not None:
+            info["category"], extra, argument = typed
+    if extra.get("guid"):
+        info.update(extra)
         return info, argument
     return info, None
 
@@ -184,6 +237,17 @@ def _count(value: Any, path: str) -> None:
         raise SensitiveOutputError(f"WebSocket diagnostic count at {path} is not a non-negative integer")
 
 
+def _label(label: Any, where: str) -> None:
+    direction, _, category = str(label).partition(":")
+    if direction not in DIRECTIONS or category not in SAFE_CATEGORIES:
+        raise SensitiveOutputError(f"WebSocket category label not in allowlist at {where}")
+
+
+def _namespace(namespace: Any, where: str) -> None:
+    if not (namespace in ("{namespace}", ROOT_NAMESPACE) or (isinstance(namespace, str) and _NAMESPACE.match(namespace))):
+        raise SensitiveOutputError(f"WebSocket namespace label not allowed at {where}")
+
+
 def validate_network_diagnostics(network: Any, path: str = "$.traffic.network") -> None:
     """Fail closed unless WebSocket diagnostics hold only allowlisted labels and integer counts."""
     if not isinstance(network, Mapping):
@@ -197,16 +261,26 @@ def validate_network_diagnostics(network: Any, path: str = "$.traffic.network") 
         if not isinstance(categories, Mapping) or not isinstance(namespaces, Mapping):
             raise SensitiveOutputError(f"Unexpected WebSocket category structure at {where}")
         for label, count in categories.items():
-            direction, _, category = str(label).partition(":")
-            if direction not in DIRECTIONS or category not in SAFE_CATEGORIES:
-                raise SensitiveOutputError(f"WebSocket category label not in allowlist at {where}.categories")
+            _label(label, f"{where}.categories")
             _count(count, f"{where}.categories")
         for namespace, count in namespaces.items():
-            if not (namespace == "{namespace}" or (isinstance(namespace, str) and _NAMESPACE.match(namespace))):
-                raise SensitiveOutputError(f"WebSocket namespace label not allowed at {where}.namespaces")
+            _namespace(namespace, f"{where}.namespaces")
             _count(count, f"{where}.namespaces")
+        by_namespace = websocket.get("namespace_categories", {})
+        if not isinstance(by_namespace, Mapping):
+            raise SensitiveOutputError(f"Unexpected WebSocket category structure at {where}")
+        for namespace, counts in by_namespace.items():
+            _namespace(namespace, f"{where}.namespace_categories")
+            if not isinstance(counts, Mapping):
+                raise SensitiveOutputError(f"Unexpected WebSocket category structure at {where}")
+            for label, count in counts.items():
+                _label(label, f"{where}.namespace_categories")
+                _count(count, f"{where}.namespace_categories")
     for index, frame in enumerate(network.get("websocket_frame_timeline") or []):
         where = f"{path}.websocket_frame_timeline[{index}]"
         if (not isinstance(frame, Mapping) or frame.get("category") not in SAFE_CATEGORIES
-                or frame.get("direction") not in DIRECTIONS):
+                or frame.get("direction") not in DIRECTIONS or not set(frame) <= FRAME_KEYS
+                or frame.get("envelope", "event_name") not in ENVELOPES
+                or frame.get("correlation_format", "uuid") not in CORRELATION_FORMATS
+                or ("guid" in frame and not (isinstance(frame["guid"], str) and _MASKED.match(frame["guid"])))):
             raise SensitiveOutputError(f"WebSocket frame record not in allowlist at {where}")

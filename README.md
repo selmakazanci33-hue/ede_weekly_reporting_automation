@@ -7,11 +7,11 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 | Phase | Status |
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
-| 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2A rerun scrolled correctly but still did not capture the Breakdown; **Phase 2B (below) needs a live rerun.** |
+| 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2B live run confirmed the Breakdown's own pivot2 query (`CONFIRMED_BY_WIDGET_ID`) but attributed no response; **Phase 2C (below) needs a live rerun.** |
 | 3. Breakdown parser | **Pending.** It is written only after the live discovery output has been reviewed. |
 | 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`). |
 
-Nothing in this repository has been tested against live Sisense yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
+Live discovery has run on the corporate laptop (sign-in, session reuse, dashboard observation, the Breakdown's pivot2 query and its filters). No extraction has run yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
 
 ## Phase 2A: live discovery fix
 
@@ -50,6 +50,49 @@ What Phase 2B adds (passive only):
 Phase 2B.1 hotfix: the first live run failed while writing reports (`SensitiveOutputError ... categories.received:csrf`). The category counter used the Socket.IO event name `csrf` as part of a key; the value was only a message count. Security events are now labelled `security_handshake`, every label comes from a fixed allowlist, and the report writer validates labels and integer counts before the unchanged secret-key guard runs.
 
 Discovery still sends no query of its own, never modifies filters or authentication state, and does not expand the extraction allow-list. No parser exists for pivot2 responses; Phase 3 waits for review of the live structure.
+
+## Phase 2C: pivot2 response attribution
+
+**Confirmed by the Phase 2B live run:** the Breakdown's pivot2 query is attributed by widget id (`CONFIRMED_BY_WIDGET_ID`) on `/gateway/`, namespace `/pivot2`, two queries; datasource MAIN, format pivot, count -1, offset 0, grand totals on; rows `[enrollment_partners.business_name]`, columns `[enrollment.insurer_name]`, measure `COUNT([enrollment.id])` (COUNT, not COUNT DISTINCT); 11 filters. EDE Details was not read. No response was attributed, and 14 received events were classified as `event:other`.
+
+**Confirmed from the Sisense pivot client source:** responses are events named `<type>-<queryGuid>`, and the query takes any `queryGuid` already present in the widget JAQL in preference to a generated UUID. Phase 2B only recognised a strict UUID after the type, so a dashboard-supplied id in another format would leave every response unrecognised. The same synthetic traffic with non-UUID ids reproduces the live symptom exactly on the Phase 2B code (query confirmed, `received=False`) and is attributed after the fix.
+
+**Hypothesis until the next live run:** that the 14 events are the two queries' 7 response messages each (`headers`, `grand`, `metadata`, `data`, `dataFinish`, `totalRows`, `finish`). The new per-namespace counts will show it directly.
+
+What Phase 2C adds (passive only):
+- Response envelopes inside `/pivot2` only: `<type>-<id>` with an opaque id (UUID or not), the same name wrapped in a `{"eventName": ...}` JSON string, Socket.IO binary events (attachment count and bytes only, never decoded), and generic events whose payload has a known type key and correlation key (only those keys are read). Security events are never inspected. Unknown event names are never stored; an unknown type with a correlation id is counted as `unknown_type`, without structure.
+- Per-namespace category counts (`Namespace /pivot2: {...}`), from the same fixed label list.
+- Response attribution by correlation id only, never by timing or order. States: `RESPONSE_ATTRIBUTED_COMPLETE`, `RESPONSE_ATTRIBUTED_INCOMPLETE`, `RESPONSE_ATTRIBUTED_ERROR`, `RESPONSE_NOT_OBSERVED`, `RESPONSE_NOT_CORRELATABLE_QUERY_HAS_NO_ID`, `RESPONSE_AMBIGUOUS_SHARED_CORRELATION_ID`, `RESPONSE_AMBIGUOUS_QUERY_NOT_CONFIRMED`. A response counts as attributed only when the query is confirmed for the widget and its id is unique among observed queries. Flags show headers, data structure, grand-total structure, and completion separately.
+- When several confirmed queries are observed, the latest one with a complete response is selected; the others are listed with their response state and whether their definition is identical.
+- Business filter review: a `PERMISSION_FILTER_NESTED_EXCLUSION` flag, and the plan years found in each source's year filter. Nothing is compared against a plan year unless `EDE_EXPECTED_PLAN_YEAR` is set, and it is deliberately left unset.
+
+**DOM fallback assessment (not activated).** The live structure probe found 2,286 elements, 390 text leaves, 4 tables, `table-grid__cell`/`table-grid__content` classes, and 4,382 px of content width, unchanged before and after the full horizontal sweep. That indicates the pivot renders all columns at once (no horizontal virtualization), which makes a DOM read technically feasible. It remains the second choice: it depends on rendered formatting (thousands separators, truncation, hidden totals), would need row/column header mapping across the 4 tables, and must be reconciled against a manual CSV export. The pivot2 response, once attributed, carries the dashboard's own data and is the recommended source.
+
+## Requirements: multi-plan-year reporting
+
+Business scope: PY2026 (current year, including the final months of 2026), PY2027 (upcoming year, including Open Enrollment activity in November–December 2026), PY2025 optional historical. Future plan years must not need code changes.
+
+1. No hardcoded plan year; plan years are configuration (planned: `EDE_REPORT_PLAN_YEARS=2026,2027`, **not read by the code yet**).
+2. Separate snapshots per plan year, never overwritten: each weekly result is kept with its snapshot timestamp.
+3. Plan year, benefit effective date, enrollment activity date, and snapshot timestamp are distinct fields. Enrollment activity month and benefit effective month are not assumed to be equal.
+4. PY2026 and PY2027 counts are never combined.
+5. The year in the actual Sisense query is validated against the requested plan year before any result is labelled; a mismatch fails the run.
+6. Year-end and Open Enrollment overlap are supported (both years reported in the same weekly run).
+7. Issuer reports have a separate section per plan year.
+8. Each plan year is reconciled independently against its own Sisense manual CSV export.
+
+Open question for the business: the live dashboard query currently filters Benefit Effective Year 2025. How each plan year is selected (a dashboard per year, a dashboard filter changed by a person, or another approved method) must be decided before Phase 3. Discovery never changes dashboard filters.
+
+## Roadmap
+
+| Step | Scope | Gate |
+|---|---|---|
+| 2C live rerun | Confirm response attribution and the response structure | Review of the console summary/HTML report |
+| 3 | Aggregate parser for the confirmed pivot2 response structure (partner, issuer, count), with totals handled explicitly | Approved structure and extraction method |
+| 4 | Validation: reconcile each plan year against its manual CSV export; plan-year check of the executed query | CSV exports per plan year |
+| 5 | Multi-plan-year snapshots (`EDE_REPORT_PLAN_YEARS`), append-only history per plan year | Business decision on plan-year selection |
+| 6 | Issuer-specific reports with per-plan-year sections | Approved report layout |
+| 7 | Scheduling | Measured session lifetime on the corporate laptop |
 
 ## Security rules built into the code
 
@@ -130,8 +173,9 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
 | Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
-| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (166 test methods total, including the Phase 2B.1 end-to-end artifact tests and cross-platform path tests) | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 159 run + 2 skipped groups by default; 166 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (166 test methods total, including the Phase 2B.1 end-to-end artifact tests and cross-platform path tests) | Query and filters confirmed live; reports written; response not attributed (addressed in 2C) |
+| Phase 2C: response envelope variants, response attribution states, concurrent and out-of-order responses, live-like end-to-end artifacts | Tested (190 test methods total) | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 183 run + 2 skipped groups by default; 190 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

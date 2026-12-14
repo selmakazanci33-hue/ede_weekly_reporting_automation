@@ -8,6 +8,11 @@ widget by widget reference or by matching its fields and aggregations against
 the widget's dashboard definition. This works even for queries sent before the
 definition was known. Only sanitized descriptions and response type structure
 are reported; no response values are read.
+
+A response is attributed to a query only through the query's own correlation id
+(masked on both sides), never by timing or order. It is reported as attributed
+only when the query is confirmed for the widget and no other observed query
+shares the id; otherwise the response state says why it is not attributed.
 """
 
 from __future__ import annotations
@@ -34,7 +39,14 @@ PIVOT2_NOT_OBSERVED = "PIVOT2_QUERY_NOT_OBSERVED"
 _PANELS = {"rows": "rows", "columns": "columns", "values": "measures", "measures": "measures",
            "filters": "scope", "scope": "scope"}
 _BARE_ID = re.compile(r"^[0-9A-Fa-f]{24}$")
-RESPONSE_COMPLETE = ("finish",)
+RESPONSE_COMPLETE = "RESPONSE_ATTRIBUTED_COMPLETE"
+RESPONSE_INCOMPLETE = "RESPONSE_ATTRIBUTED_INCOMPLETE"
+RESPONSE_ERROR = "RESPONSE_ATTRIBUTED_ERROR"
+RESPONSE_NOT_OBSERVED = "RESPONSE_NOT_OBSERVED"
+RESPONSE_NO_CORRELATION_ID = "RESPONSE_NOT_CORRELATABLE_QUERY_HAS_NO_ID"
+RESPONSE_SHARED_ID = "RESPONSE_AMBIGUOUS_SHARED_CORRELATION_ID"
+RESPONSE_QUERY_NOT_CONFIRMED = "RESPONSE_AMBIGUOUS_QUERY_NOT_CONFIRMED"
+ATTRIBUTED_RESPONSES = frozenset({RESPONSE_COMPLETE, RESPONSE_INCOMPLETE, RESPONSE_ERROR})
 
 
 def _dim(jaql: Mapping[str, Any]) -> str:
@@ -149,8 +161,45 @@ def _response_summary(chain: Mapping[str, Any] | None) -> dict[str, Any]:
         if chain.get("last_ms") is not None and chain.get("first_ms") is not None else None,
         "finished": "finish" in types,
         "error_received": "error" in types,
+        "envelopes": chain.get("envelopes", {}),
+        "correlation_formats": chain.get("correlation_formats", []),
+        "binary_attachment_frames": chain.get("binary_attachment_frames", 0),
         "structure": chain.get("shapes", {}),
         "values_read": False,
+    }
+
+
+def response_attribution(query: Mapping[str, Any], level: str, chain: Mapping[str, Any] | None,
+                         id_counts: Mapping[Any, int]) -> dict[str, Any]:
+    """Response state for one query from correlation evidence only (never timing or order)."""
+    guid = query.get("guid")
+    types = (chain or {}).get("message_types", {})
+    if guid is None:
+        state = RESPONSE_NO_CORRELATION_ID
+    elif id_counts.get(guid, 0) > 1:
+        state = RESPONSE_SHARED_ID
+    elif chain is None:
+        state = RESPONSE_NOT_OBSERVED
+    elif level not in CONFIRMED:
+        state = RESPONSE_QUERY_NOT_CONFIRMED
+    elif "error" in types:
+        state = RESPONSE_ERROR
+    elif "finish" in types:
+        state = RESPONSE_COMPLETE
+    else:
+        state = RESPONSE_INCOMPLETE
+    first, sent = (chain or {}).get("first_ms"), query.get("t_ms")
+    return {
+        "state": state,
+        "query_observed": True,
+        "response_envelope_observed": chain is not None,
+        "response_attributed": state in ATTRIBUTED_RESPONSES,
+        "headers_observed": "headers" in types,
+        "data_structure_observed": "data" in (chain or {}).get("shapes", {}),
+        "grand_total_structure_observed": "grand" in (chain or {}).get("shapes", {}),
+        "completion_observed": "finish" in types,
+        "unknown_message_types": types.get("unknown_type", 0),
+        "response_before_query": first is not None and sent is not None and first < sent,
     }
 
 
@@ -169,32 +218,61 @@ def evaluate_pivot2(evidence: Mapping[str, Any] | None, widget: Mapping[str, Any
         "note": "Queries are the dashboard's own pivot2 messages, observed passively. Response values are not read; "
                 "only message types, sizes, and type structure are reported.",
     }
-    attributed: list[tuple[str, Mapping[str, Any]]] = []
+    queries = list(queries)
+    id_counts: dict[Any, int] = {}
+    for query in queries:
+        if query.get("guid") is not None:
+            id_counts[query["guid"]] = id_counts.get(query["guid"], 0) + 1
+    attributed: list[tuple[str, dict[str, Any]]] = []
     for query in queries:
         jaql = query.get("jaql") or {}
         level, reasons = attribute(jaql, widget, widget_id)
         section["queries_observed"] += 1
+        chain = responses.get(query.get("guid")) if query.get("guid") is not None else None
         entry = {"query_id": query.get("guid"), "t_ms": query.get("t_ms"), "namespace": query.get("namespace"),
-                 "attribution": level, "attribution_reasons": reasons}
+                 "attribution": level, "attribution_reasons": reasons,
+                 "response_attribution": response_attribution(query, level, chain, id_counts)}
         if level == NOT_ATTRIBUTED:
             entry["item_count"] = len(jaql.get("metadata") or []) if isinstance(jaql.get("metadata"), list) else 0
-            entry["response"] = {k: v for k, v in _response_summary(responses.get(query.get("guid"))).items()
-                                 if k not in ("structure",)}
+            entry["response"] = {k: v for k, v in _response_summary(chain).items() if k not in ("structure",)}
             section["other_queries"].append(entry)
             continue
-        attributed.append((level, {**entry, "_jaql": jaql}))
+        attributed.append((level, {**entry, "_jaql": jaql, "_chain": chain}))
 
-    chosen = next((e for lvl, e in attributed if lvl in CONFIRMED), None) or (attributed[0][1] if attributed else None)
+    confirmed = [e for lvl, e in attributed if lvl in CONFIRMED]
+    complete = [e for e in confirmed if e["response_attribution"]["state"] == RESPONSE_COMPLETE]
+    if complete:
+        chosen, reason = complete[-1], "latest confirmed query with a complete attributed response"
+    elif confirmed:
+        chosen, reason = confirmed[-1], "latest confirmed query (no complete attributed response)"
+    elif attributed:
+        chosen, reason = attributed[0][1], "first probable query (no confirmed query)"
+    else:
+        chosen, reason = None, None
     jaql = None
     if chosen is not None:
-        jaql = chosen.pop("_jaql")
-        chosen["definition"] = describe_payload(jaql)
+        jaql = chosen["_jaql"]
+        definition = describe_payload(jaql)
+        chosen["selected_because"] = reason
+        chosen["definition"] = definition
         chosen["identifier_usage"] = identifier_usage(jaql)
-        chosen["response"] = _response_summary(responses.get(chosen["query_id"]))
-        chosen["repeat_queries_with_same_attribution"] = sum(1 for lvl, _ in attributed) - 1
+        chosen["response"] = _response_summary(chosen["_chain"])
+        chosen["repeat_queries_with_same_attribution"] = len(attributed) - 1
+        chosen["additional_attributed_queries"] = [
+            {"query_id": e["query_id"], "t_ms": e["t_ms"], "attribution": e["attribution"],
+             "response_state": e["response_attribution"]["state"],
+             "definition_identical_to_selected": describe_payload(e["_jaql"]) == definition}
+            for _, e in attributed if e is not chosen]
         section["breakdown_query"] = chosen
     for _, entry in attributed:
         entry.pop("_jaql", None)
+        entry.pop("_chain", None)
+    query_ids = set(id_counts)
+    section["response_envelopes"] = {
+        "chains_observed": len(responses),
+        "chains_without_matching_query": sum(1 for guid in responses if guid not in query_ids),
+        "unknown_type_messages": sum(c.get("message_types", {}).get("unknown_type", 0) for c in responses.values()),
+    }
 
     if chosen is not None and chosen["attribution"] in CONFIRMED:
         section["status"] = PIVOT2_CONFIRMED

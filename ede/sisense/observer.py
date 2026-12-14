@@ -23,7 +23,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from ede.sisense.endpoints import is_dashboard_definition, parse_jaql_endpoint, unrecognized_query_path
-from ede.sisense.websocket_frames import parse_frame, shape
+from ede.sisense.websocket_frames import OTHER_EVENT, ROOT_NAMESPACE, parse_frame, shape
 
 MAX_QUERY_REQUESTS = 300
 MAX_DEFINITION_REQUESTS = 10
@@ -84,6 +84,7 @@ class QueryTrafficObserver:
         self._off_host_requests = 0
         self._events_after_stop = 0
         self._frames_after_stop = 0
+        self._pending_attachments: dict[str, list[Any]] = {}
         self._dropped = 0
         self._stopped = False
         self._has_success: bool | None = None
@@ -225,7 +226,7 @@ class QueryTrafficObserver:
                 stats = self._websockets.setdefault(parts.path, {
                     "same_host": int(parts.netloc == self._host), "connections": 0, "frames_sent": 0,
                     "frames_received": 0, "bytes_received": 0, "sent_frames_mentioning_targets": 0,
-                    "categories": Counter(), "namespaces": Counter(),
+                    "categories": Counter(), "namespaces": Counter(), "namespace_categories": {},
                 })
                 stats["connections"] += 1
                 self._last_activity = self._clock()
@@ -244,33 +245,56 @@ class QueryTrafficObserver:
         now = self._clock()
         info["t_ms"] = self._offset_ms(now)
         info["path"] = path
-        stats["categories"][f"{direction}:{info['category']}"] += 1
+        label = f"{direction}:{info['category']}"
+        stats["categories"][label] += 1
         if info.get("namespace"):
             stats["namespaces"][info["namespace"]] += 1
+        if info.get("socket"):
+            namespace = info.get("namespace", ROOT_NAMESPACE)
+            stats["namespace_categories"].setdefault(namespace, Counter())[label] += 1
         if len(self._frames) < MAX_FRAME_RECORDS:
             self._frames.append(info)
         else:
             self._frames_truncated += 1
         guid = info.get("guid")
+        if info["category"] == "binary":
+            pending = self._pending_attachments.get(path)
+            chain = self._pivot_responses.get(pending[0]) if pending else None
+            if chain is not None:
+                chain["frames"] += 1
+                chain["bytes"] += info["size"]
+                chain["binary_attachment_frames"] += 1
+                pending[1] -= 1
+                if pending[1] <= 0:
+                    del self._pending_attachments[path]
+            return
         if info["category"] == "pivot_query" and argument is not None:
             if len(self._pivot_queries) < MAX_PIVOT_QUERIES:
                 self._pivot_queries.append({"guid": guid, "t_ms": info["t_ms"], "path": path,
                                             "namespace": info.get("namespace"), "jaql": argument})
-        elif guid and info["category"].startswith("pivot_"):
+        elif guid and direction == "received" and (info["category"].startswith("pivot_")
+                                                   or info["category"] == OTHER_EVENT):
             chain = self._pivot_responses.get(guid)
             if chain is None:
                 if len(self._pivot_responses) >= MAX_PIVOT_QUERIES:
                     return
                 chain = self._pivot_responses[guid] = {"categories": Counter(), "order": [], "frames": 0,
-                                                       "bytes": 0, "first_ms": info["t_ms"], "shapes": {}}
-            message_type = info["category"][len("pivot_"):]
+                                                       "bytes": 0, "first_ms": info["t_ms"], "shapes": {},
+                                                       "envelopes": Counter(), "correlation_formats": set(),
+                                                       "binary_attachment_frames": 0}
+            known = info["category"] != OTHER_EVENT
+            message_type = info["category"][len("pivot_"):] if known else "unknown_type"
+            chain["envelopes"][info.get("envelope", "event_name")] += 1
+            chain["correlation_formats"].add(info.get("correlation_format", "uuid"))
+            if info.get("binary_attachments"):
+                self._pending_attachments[path] = [guid, info["binary_attachments"]]
             chain["categories"][message_type] += 1
             if message_type not in chain["order"]:
                 chain["order"].append(message_type)
             chain["frames"] += 1
             chain["bytes"] += info["size"]
             chain["last_ms"] = info["t_ms"]
-            if message_type not in chain["shapes"] and info["size"] <= MAX_SHAPE_FRAME_BYTES:
+            if known and message_type not in chain["shapes"] and info["size"] <= MAX_SHAPE_FRAME_BYTES:
                 chain["shapes"][message_type] = shape(argument)
 
     def _on_frame_sent(self, stats: dict[str, Any], path: str, payload: Any) -> None:
@@ -395,8 +419,7 @@ class QueryTrafficObserver:
                 "patterns_truncated": len(self._patterns) >= MAX_PATTERNS,
                 "off_host_requests": self._off_host_requests,
                 "unrecognized_query_endpoints": list(self._unrecognized),
-                "websockets": [{"path": path, **{k: dict(sorted(v.items())) if isinstance(v, Counter) else v
-                                                 for k, v in stats.items()}}
+                "websockets": [{"path": path, **{k: _plain(v) for k, v in stats.items()}}
                                for path, stats in self._websockets.items()],
                 "websocket_frame_timeline": [dict(frame) for frame in self._frames[:MAX_TIMELINE_FRAMES]],
                 "websocket_frames_recorded": len(self._frames),
@@ -419,6 +442,17 @@ class QueryTrafficObserver:
             }
 
 
+def _plain(value: Any) -> Any:
+    if isinstance(value, Counter):
+        return dict(sorted(value.items()))
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in sorted(value.items())}
+    return value
+
+
 def _chain_summary(chain: dict[str, Any]) -> dict[str, Any]:
     return {"message_types": dict(chain["categories"]), "order": list(chain["order"]), "frames": chain["frames"],
-            "bytes": chain["bytes"], "first_ms": chain["first_ms"], "last_ms": chain.get("last_ms")}
+            "bytes": chain["bytes"], "first_ms": chain["first_ms"], "last_ms": chain.get("last_ms"),
+            "envelopes": dict(sorted(chain["envelopes"].items())),
+            "correlation_formats": sorted(chain["correlation_formats"]),
+            "binary_attachment_frames": chain["binary_attachment_frames"]}
