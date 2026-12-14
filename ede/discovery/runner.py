@@ -2,7 +2,8 @@
 
 Sends no JAQL request of its own. It only reads Request/Response objects the
 dashboard already produced in the authenticated context, and only reads the
-response body of the aggregate Breakdown widget.
+response body of the aggregate Breakdown widget. Pivot2 WebSocket queries are
+evaluated from structural frame records; pivot2 response values are not read.
 """
 
 from __future__ import annotations
@@ -210,6 +211,7 @@ def run_discovery(settings: Settings, *, interactive: bool = False, max_scroll_s
                 definition_bodies=definition_bodies(observer),
                 unrecognized_query_paths=observer.unrecognized_query_paths(),
                 websocket_paths=observer.websocket_paths(),
+                pivot2_evidence=observer.pivot2_evidence(),
                 scroll=scroll,
                 traffic_diagnostics=observer.diagnostics(),
                 business_rules=settings.business_rules,

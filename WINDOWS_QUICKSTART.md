@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 121 tests ... OK (skipped=1)`. The tests block network access and use synthetic data only. `skipped=1` is expected. It is the group of 4 tests that run the scroll scripts in a local headless browser, reported by unittest as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
+Expected: `Ran 145 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -103,10 +103,10 @@ Connection check
 
 ## 5. Run discovery
 
-First update to the Phase 2A code from the approved repository (`git pull`). Dependencies are unchanged, so no reinstall is needed.
+First update to the Phase 2B code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 121 tests ... OK (skipped=1)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 145 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
@@ -139,12 +139,12 @@ Options:
 
 Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (not yet implemented).
 
-## Final command sequence (Phase 2A)
+## Final command sequence (Phase 2B)
 
 ```powershell
 cd <path-to>\ede_weekly_reporting_automation
 git pull                                                            # organization-approved repository only
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 121 tests ... OK (skipped=1)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 145 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
 .\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
 # Only if needed:
@@ -157,7 +157,7 @@ Send back the console summary, or `reports\discovery\ede_widget_discovery.html`.
 
 | Path | Contents | Share for review? |
 |---|---|---|
-| Console summary | Status, widget ids, endpoint, datasource, dimensions, measures, filters, response structure, network diagnostics, JAQL attribution, dashboard-definition metadata, business filter review, blockers | **Yes** |
+| Console summary | Status, widget ids, endpoint, datasource, dimensions, measures, filters, response structure, network diagnostics, JAQL attribution, dashboard-definition metadata, pivot2 WebSocket transport, business filter review, blockers | **Yes** |
 | `reports\discovery\ede_widget_discovery.html` | Same content as the console summary, formatted for reading | **Yes** |
 | `reports\discovery\ede_widget_discovery.json` | Same content, machine-readable | **Yes** |
 | `runtime\verified\breakdown_widget.json` | The observed Breakdown request, marked `OBSERVED_PENDING_USER_REVIEW` | No (keep local) |
@@ -168,10 +168,10 @@ Send back the console summary, or `reports\discovery\ede_widget_discovery.html`.
 Report status values:
 
 - `DISCOVERY_COMPLETE_PENDING_REVIEW`: both widgets were found, and the Breakdown definition and response structure were captured.
-- `DISCOVERY_PARTIAL`: the Breakdown was captured, but EDE Details was not observed.
+- `DISCOVERY_PARTIAL`: the Breakdown was captured but something is still pending: EDE Details was not observed, or the Breakdown query was captured on the pivot2 WebSocket (`BREAKDOWN_TRANSPORT_PIVOT2_WEBSOCKET`), in which case nothing is saved under `runtime\verified\` yet.
 - `DISCOVERY_BLOCKED`: a required item is missing. The report names the exact blocker, and nothing is saved under `runtime\verified\`.
 
-The network diagnostics show URL patterns (ids and tokens replaced, query strings dropped), methods, statuses, counts, and websocket frame counts. They never include headers, cookies, request or response bodies, or frame contents.
+The network diagnostics show URL patterns (ids and tokens replaced, query strings dropped), methods, statuses, counts, and websocket frame counts and categories (packet type, namespace, event kind, hashed query id). They never include headers, cookies, request or response bodies, or frame contents.
 
 What the reports never contain: response values from EDE Details, identifier filter values (household, application, enrollment, member and similar, shown only as counts), cookies, tokens, or header values.
 
@@ -204,7 +204,7 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 |---|---|
 | `TRIGGERED_JAQL` | Scrolling right issued additional JAQL requests (the pivot loads columns on demand). The report lists every Breakdown definition seen; send it for review. |
 | `TRIGGERED_OTHER_REQUESTS` / `TRIGGERED_WEBSOCKET_QUERY_FRAMES` | Scrolling right caused non-JAQL traffic; the network diagnostics show the URL patterns or websocket path. Report it; the allow-list is not expanded automatically. |
-| `WEBSOCKET_FRAMES_ONLY` | Only websocket frames were sent, without mentioning the widget (often keep-alives). Treat as no new data unless other evidence appears. |
+| `WEBSOCKET_FRAMES_ONLY` | Only websocket frames were sent, without mentioning the widget (often keep-alives). Treat as no new data unless other evidence appears. Since Phase 2B, the `Frame categories` line under the WebSocket shows whether they were `engineio_ping`/`engineio_pong` or `pivot_query`. |
 | `NO_NEW_REQUESTS` | Scrolling right only rendered data that was already loaded. |
 | `CONTAINER_DID_NOT_MOVE` / `NO_SCROLLABLE_CONTAINER` | The pivot was not horizontally scrollable this way. Use `--interactive` and scroll right manually; the interactive window still records requests. |
 
@@ -214,19 +214,35 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 | `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
 | `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
 | Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
-| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the Phase 2A code is installed (104 tests). |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (145 tests). |
 | `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
 | `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
 | `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |
 | `JAQL attribution` shows `payload_has_no_widget_field` or `widget_field_not_recognized` | Requests were captured but could not be tied to a widget; report the listed payload keys. |
 | `PERMISSION_STATUS_INCLUDES_NON_ACTIVE` / `PERMISSION_FILTER_TURNED_OFF` / `PLAN_YEAR_MISMATCH` | Business filter review flags. Report them; they do not block discovery and nothing was changed. |
 
+### Pivot2 transport (Phase 2B)
+
+The console section `Pivot2 WebSocket transport: <status>` reports the Breakdown widget's own pivot2 query:
+
+| Status | Meaning / action |
+|---|---|
+| `PIVOT2_WEBSOCKET_QUERY_CONFIRMED` | The Breakdown's pivot query was observed and matched to the widget. The report status is `DISCOVERY_PARTIAL` with the non-critical blocker `BREAKDOWN_TRANSPORT_PIVOT2_WEBSOCKET`. This is the expected result. Send the console summary or HTML report for review: it shows the query's dimensions, measures, filters, identifier usage, and response message structure (no values). |
+| `PIVOT2_WEBSOCKET_QUERY_PROBABLE` | A pivot query shares fields with the Breakdown but differs from its definition (for example a different aggregation). `BREAKDOWN_WIDGET_NOT_OBSERVED` remains. Send the summary; do not change filters. |
+| `PIVOT2_QUERIES_NOT_ATTRIBUTED` | Pivot queries were seen, but none match the Breakdown definition. Send the summary. |
+| `PIVOT2_QUERY_NOT_OBSERVED` | No pivot query was seen. Check that the `/gateway/` WebSocket line shows `namespaces={'/pivot2': ...}`. If the Breakdown showed data but no query was seen, the dashboard may have served cached results; rerun once in a new PowerShell window. Do not clear `runtime\auth` for this. |
+
+`Pivot DOM structure before_widget_scroll / after_horizontal_scroll` lines show element counts and row/column index ranges inside the Breakdown pivot (no cell text). When the column index range moves after scrolling, the pivot renders columns on demand (virtualization). Send these lines with the summary.
+
+`WebSocket frames after stop` counts keep-alive frames that arrived after observation ended. Unlike `events ignored after stop`, a non-zero value here is normal.
+
 ### Discovery blockers
 
 | Blocker code | Action |
 |---|---|
 | `NO_DASHBOARD_QUERY_TRAFFIC` | The dashboard made no JAQL requests. Confirm that it renders data in the opened window. If the report lists `websocket_paths` or `unrecognized_query_endpoints`, report them; the dashboard may use a different query channel. |
-| `BREAKDOWN_WIDGET_NOT_OBSERVED` | Rerun with `--interactive --max-scroll-steps 25` and scroll until the Breakdown shows data. Then send the console summary. Its blocker details list the widget's type from the dashboard definition (for example `pivot2`) and the JAQL attribution counts. Its network diagnostics list any `EXCLUDED-BY-ALLOWLIST` POST patterns and websocket paths with `sent-frames-mentioning-targets`. These show whether the widget uses another query channel. Do not change filters, and do not expand the endpoint allow-list. |
+| `BREAKDOWN_TRANSPORT_PIVOT2_WEBSOCKET` (non-critical) | The Breakdown query was captured on the pivot2 WebSocket. Nothing was saved and no response values were read. Send the report for review; an extraction method is chosen only after that review. |
+| `BREAKDOWN_WIDGET_NOT_OBSERVED` | Check the `Pivot2 WebSocket transport` status above first. Otherwise rerun with `--interactive --max-scroll-steps 25` and scroll until the Breakdown shows data. Then send the console summary. Its blocker details list the widget's type from the dashboard definition (for example `pivot2`) and the JAQL attribution counts. Its network diagnostics list any `EXCLUDED-BY-ALLOWLIST` POST patterns and websocket paths with `sent-frames-mentioning-targets`. These show whether the widget uses another query channel. Do not change filters, and do not expand the endpoint allow-list. |
 | `BREAKDOWN_NOT_SUCCESSFUL` | The widget request failed (see `http_statuses`). A 403 means the account lacks access to that datasource. |
 | `MULTIPLE_BREAKDOWN_DEFINITIONS` | Rerun without touching filters. If it persists, the widget may issue separate data and total queries; report both definitions for review. |
 | `DUPLICATE_TARGET_TITLE` | Two widgets share the target title. Report the widget ids listed. |

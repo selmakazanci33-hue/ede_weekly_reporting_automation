@@ -172,19 +172,25 @@ def compare_sources(left: list[dict[str, Any]], right: list[dict[str, Any]], lef
 def review(*, breakdown_payload: Mapping[str, Any] | None, breakdown_definition: Mapping[str, Any] | None,
            details_payload: Mapping[str, Any] | None, dashboard_filters: list[tuple[Mapping[str, Any], bool]],
            breakdown_definition_jaqls: list[tuple[str, Mapping[str, Any], bool]],
-           rules: BusinessRules) -> dict[str, Any]:
-    breakdown_observed = entries_from_payload(breakdown_payload, "breakdown_observed_jaql")
+           rules: BusinessRules, breakdown_pivot2_query: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    pivot2_source = breakdown_payload is None and breakdown_pivot2_query is not None
+    breakdown_observed = (entries_from_payload(breakdown_pivot2_query, "breakdown_pivot2_query") if pivot2_source
+                          else entries_from_payload(breakdown_payload, "breakdown_observed_jaql"))
     breakdown_defined = entries_from_jaqls(breakdown_definition_jaqls, "breakdown_definition")
     details_observed = entries_from_payload(details_payload, "ede_details_observed_jaql")
     dashboard = entries_from_jaqls((("dashboard_filter", j, d) for j, d in dashboard_filters), "dashboard_definition")
 
     flags = []
-    for entries, name in ((breakdown_observed, "breakdown_observed_jaql"), (breakdown_defined, "breakdown_definition"),
+    observed_name = "breakdown_pivot2_query" if pivot2_source else "breakdown_observed_jaql"
+    for entries, name in ((breakdown_observed, observed_name), (breakdown_defined, "breakdown_definition"),
                           (details_observed, "ede_details_observed_jaql"), (dashboard, "dashboard_definition")):
         flags.extend(_flags_for(entries, name, rules))
 
     if breakdown_payload is not None:
         status = "BREAKDOWN_FILTERS_CAPTURED"
+        comparison = compare_sources(breakdown_observed, details_observed, "breakdown", "ede_details")
+    elif pivot2_source:
+        status = "BREAKDOWN_FILTERS_CAPTURED_FROM_PIVOT2_QUERY"
         comparison = compare_sources(breakdown_observed, details_observed, "breakdown", "ede_details")
     elif breakdown_definition is not None:
         status = "BREAKDOWN_FILTERS_FROM_DEFINITION_ONLY"

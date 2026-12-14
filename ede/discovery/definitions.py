@@ -103,5 +103,39 @@ def describe_definition_widget(widget: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def dashboard_filter_inheritance(widget: Mapping[str, Any] | None,
+                                 filters: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Expected inheritance of each dashboard filter by a widget, from the widget's ``metadata.ignore`` settings.
+
+    This is the definition-level expectation only; the widget's executed query
+    (REST JAQL or pivot2 ``pivot`` message) is the evidence of the filters applied.
+    """
+    metadata = widget.get("metadata") if isinstance(widget, Mapping) else None
+    ignore = metadata.get("ignore") if isinstance(metadata, Mapping) else None
+    ignore = ignore if isinstance(ignore, Mapping) else {}
+    ignore_all = ignore.get("all") is True
+    ignored_dims = {str(d).lower() for d in ignore.get("dimensions") or [] if isinstance(d, str)}
+    ignored_ids = {str(i) for i in ignore.get("ids") or [] if isinstance(i, str)}
+    out = []
+    for item in filters:
+        jaql = item.get("jaql") if isinstance(item.get("jaql"), Mapping) else (
+            item["levels"][0] if isinstance(item.get("levels"), list) and item["levels"]
+            and isinstance(item["levels"][0], Mapping) else {})
+        dim = jaql.get("dim")
+        if item.get("disabled") is True:
+            status = "DISABLED_ON_DASHBOARD"
+        elif ignore_all:
+            status = "IGNORED_BY_WIDGET_ALL"
+        elif isinstance(dim, str) and dim.lower() in ignored_dims:
+            status = "IGNORED_BY_WIDGET_DIMENSION"
+        elif str(item.get("instanceid")) in ignored_ids:
+            status = "IGNORED_BY_WIDGET_FILTER_ID"
+        else:
+            status = "EXPECTED_INHERITED"
+        out.append({"dim": dim, "title": jaql.get("title"), "cascading_levels": len(item.get("levels") or []),
+                    "status": status})
+    return out
+
+
 def describe_dashboard_filters(filters: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [{"disabled": disabled, "jaql": describe_jaql(jaql)} for jaql, disabled in dashboard_filter_jaqls(filters)]

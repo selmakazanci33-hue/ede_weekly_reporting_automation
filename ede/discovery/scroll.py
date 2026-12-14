@@ -281,6 +281,46 @@ SCROLL_INVENTORY_JS = """(args) => {
   return {widget_found: roots.length > 0, widget_located_by: locatedBy, candidates_rejected_as_excluded: rejected,
           items: items.slice(0, 50).concat(pageItems.slice(0, args.limit || 15))};
 }"""
+# Structure of the rendered pivot inside the verified widget id only (never located by
+# title, never an element containing an excluded widget). Counts tags, CSS classes,
+# role and data-/aria- attribute names, and ranges of numeric values of index-like
+# data- attributes (row/column/index/level names only, so a numeric data-value is never
+# reported). Cell text is never read; text presence is only counted.
+PIVOT_DOM_PROBE_JS = """(args) => {
+  const sel = '[widgetid="ID"], [data-widget-id="ID"], [data-oid="ID"]';
+  let root = null;
+  for (const id of args.widget_ids || []) { root = document.querySelector(sel.split('ID').join(id)); if (root) break; }
+  if (!root) return {found: false};
+  for (const id of args.exclude_ids || []) {
+    const x = document.querySelector(sel.split('ID').join(id));
+    if (x && (root.contains(x) || x.contains(root))) return {found: false, rejected_as_excluded: true};
+  }
+  const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
+  const tags = {}, classes = {}, attributes = {}, roles = {}, numeric = {};
+  let elements = 0, textLeaves = 0;
+  for (const el of root.querySelectorAll('*')) {
+    elements++;
+    bump(tags, el.tagName.toLowerCase());
+    for (const c of el.classList) if (/^[A-Za-z][\\w-]{0,40}$/.test(c)) bump(classes, c);
+    const role = el.getAttribute('role');
+    if (role && /^[a-z]{1,20}$/.test(role)) bump(roles, role);
+    for (const a of el.attributes) {
+      if (!/^(data|aria)-[a-z0-9-]{1,40}$/.test(a.name) || a.name === 'aria-label') continue;
+      bump(attributes, a.name);
+      if (/^data-[a-z-]*(row|col|column|index|idx|level|depth)[a-z-]*$/.test(a.name) && /^\\d{1,6}$/.test(a.value)) {
+        const n = Number(a.value);
+        const s = numeric[a.name] || (numeric[a.name] = {min: n, max: n, count: 0});
+        s.min = Math.min(s.min, n); s.max = Math.max(s.max, n); s.count++;
+      }
+    }
+    if (!el.children.length && (el.textContent || '').trim().length) textLeaves++;
+  }
+  const top = (o, n) => Object.entries(o).sort((p, q) => q[1] - p[1]).slice(0, n).map(([k, v]) => ({name: k, count: v}));
+  return {found: true, elements: elements, text_leaf_elements: textLeaves,
+          tables: root.querySelectorAll('table').length, tags: top(tags, 12), classes: top(classes, 25),
+          attributes: top(attributes, 25), roles: top(roles, 10),
+          numeric_attributes: Object.entries(numeric).slice(0, 15).map(([k, v]) => Object.assign({name: k}, v))};
+}"""
 # One step on one tagged container along one axis. The step is capped at 80% of the
 # visible size so lazily rendered columns/rows are never skipped.
 CONTAINER_STEP_JS = """(args) => {
@@ -465,7 +505,13 @@ def explore_widget_scroll(page: Any, observer: Any, settings: ScrollSettings, wi
     totals_before = _activity(observer)
     plan = [("x", item, settings.horizontal_step_pixels, settings.horizontal_max_steps) for item in horizontal]
     plan += [("y", item, settings.step_pixels, settings.nested_vertical_max_steps) for item in vertical]
-    for axis, item, pixels, max_steps in plan:
+    probe_by_id = result["widget_located_by"] == "widget_id"
+    probe_args = {"widget_ids": ids, "exclude_ids": [wid for wid in exclude_widget_ids if wid]}
+    if probe_by_id:
+        result["pivot_dom_probe"] = {"before_widget_scroll": _evaluate(page, PIVOT_DOM_PROBE_JS, probe_args)}
+    for position, (axis, item, pixels, max_steps) in enumerate(plan):
+        if probe_by_id and axis == "y" and (position == 0 or plan[position - 1][0] == "x"):
+            result["pivot_dom_probe"]["after_horizontal_scroll"] = _evaluate(page, PIVOT_DOM_PROBE_JS, probe_args)
         before, sweep_started = _activity(observer), clock()
         sweep = _sweep(page, observer, item["key"], axis, pixels, max_steps, settle, deadline, clock)
         sweep["requests_during_sweep"] = _delta(before, _activity(observer))
@@ -474,6 +520,8 @@ def explore_widget_scroll(page: Any, observer: Any, settings: ScrollSettings, wi
         result["sweeps"].append(sweep)
         logger.info("Widget %s sweep of %s ended (%s) after %d step(s): %s", sweep["axis"], item["key"],
                     sweep["stop_reason"], sweep["steps"], sweep["effect"])
+    if probe_by_id and "after_horizontal_scroll" not in result["pivot_dom_probe"]:
+        result["pivot_dom_probe"]["after_horizontal_scroll"] = _evaluate(page, PIVOT_DOM_PROBE_JS, probe_args)
     result.update({
         "performed": bool(result["sweeps"]),
         "horizontal_scroll_effect": _combined_effect(result["sweeps"], "horizontal", bool(horizontal)),

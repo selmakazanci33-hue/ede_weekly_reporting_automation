@@ -21,12 +21,14 @@ from urllib.parse import urlsplit
 from ede.config import BREAKDOWN_WIDGET_TITLE, EDE_DETAILS_WIDGET_TITLE, BusinessRules
 from ede.discovery import business_filters
 from ede.discovery.definitions import (
+    dashboard_filter_inheritance,
     dashboard_filter_jaqls,
     definition_index,
     describe_dashboard_filters,
     describe_definition_widget,
     panel_jaqls,
 )
+from ede.discovery.pivot2 import PIVOT2_CONFIRMED, evaluate_pivot2
 from ede.discovery.response_shape import describe_response
 from ede.discovery.structure import describe_payload, identifier_dimensions, identifier_filters_with_values
 from ede.sisense.endpoints import parse_jaql_endpoint
@@ -190,6 +192,7 @@ def evaluate_discovery(
     scroll: Mapping[str, Any] | None = None,
     traffic_diagnostics: Mapping[str, Any] | None = None,
     business_rules: BusinessRules | None = None,
+    pivot2_evidence: Mapping[str, Any] | None = None,
     breakdown_title: str = BREAKDOWN_WIDGET_TITLE,
     details_title: str = EDE_DETAILS_WIDGET_TITLE,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -267,11 +270,34 @@ def evaluate_discovery(
 
     breakdown_section: dict[str, Any] = {"title": breakdown_title, "status": "NOT_OBSERVED"}
     result = DiscoveryResult(report={})
+    breakdown_defined = defined_ids(breakdown_title)
+    pivot_widget_id = breakdown_ids[0] if len(breakdown_ids) == 1 else (
+        breakdown_defined[0] if len(breakdown_defined) == 1 else None)
+    pivot_section, pivot_jaql = evaluate_pivot2(pivot2_evidence, index.widgets.get(pivot_widget_id or ""),
+                                                pivot_widget_id)
     if len(breakdown_ids) == 1:
         breakdown_section = _evaluate_breakdown(breakdown_ids[0], by_widget[breakdown_ids[0]], host,
                                                 breakdown_title, blockers, result)
         breakdown_section["widget_type"] = definition_widgets.get(breakdown_ids[0], {}).get("type")
         breakdown_section["widget_subtype"] = definition_widgets.get(breakdown_ids[0], {}).get("subtype")
+    elif not breakdown_ids and pivot_section["status"] == PIVOT2_CONFIRMED:
+        pivot_query = pivot_section["breakdown_query"]
+        breakdown_section.update({
+            "status": "OBSERVED_VIA_PIVOT2_WEBSOCKET_PENDING_REVIEW",
+            "widget_id": pivot_widget_id,
+            "transport": "pivot2_websocket",
+            "query_attribution": pivot_query["attribution"],
+            "response_policy": "NOT_READ (pivot2 response values are not read during discovery)",
+        })
+        blockers.append(Blocker(
+            "BREAKDOWN_TRANSPORT_PIVOT2_WEBSOCKET",
+            "The Breakdown widget's own query was observed on the Sisense pivot2 WebSocket, not the REST JAQL "
+            "endpoint, so the REST extraction path does not apply as built. Review the captured definition and "
+            "response structure, then approve an extraction method.",
+            {"query_id": pivot_query["query_id"], "attribution": pivot_query["attribution"],
+             "response_message_order": pivot_query["response"].get("message_order"),
+             "response_finished": pivot_query["response"].get("finished")},
+        ))
     elif not breakdown_ids and (queries or defined_ids(breakdown_title)):
         in_definition = defined_only(breakdown_title)
         blockers.append(Blocker(
@@ -281,7 +307,9 @@ def evaluate_discovery(
                "allow-listed endpoint (it may use another query channel or did not load)." if in_definition else ""),
             {**hints, "widget_ids_in_dashboard_definition": in_definition,
              "widget_types_in_dashboard_definition": {wid: definition_widgets[wid].get("type") for wid in in_definition},
-             "jaql_attribution": dict(attribution)},
+             "jaql_attribution": dict(attribution),
+             "pivot2_status": pivot_section["status"],
+             "pivot2_queries_observed": pivot_section["queries_observed"]},
         ))
 
     details_section: dict[str, Any] = {"title": details_title, "status": "NOT_OBSERVED", "response_policy": "NOT_READ"}
@@ -293,7 +321,6 @@ def evaluate_discovery(
                                 f"No observed JAQL request was attributed to a widget titled {details_title!r}.",
                                 {"widget_ids_in_dashboard_definition": defined_only(details_title)}))
 
-    breakdown_defined = defined_ids(breakdown_title)
     breakdown_definition_widget = index.widgets.get(breakdown_ids[0] if len(breakdown_ids) == 1 else
                                                     (breakdown_defined[0] if len(breakdown_defined) == 1 else ""))
     if breakdown_definition_widget is not None:
@@ -314,7 +341,10 @@ def evaluate_discovery(
         dashboard_filters=dashboard_filter_jaqls(index.dashboard_filters),
         breakdown_definition_jaqls=panel_jaqls(breakdown_definition_widget) if breakdown_definition_widget else [],
         rules=business_rules or BusinessRules(),
+        breakdown_pivot2_query=pivot_jaql if pivot_section["status"] == PIVOT2_CONFIRMED else None,
     )
+    filter_review["breakdown_dashboard_filter_inheritance"] = dashboard_filter_inheritance(
+        breakdown_definition_widget, index.dashboard_filters)
 
     target_ids = set(breakdown_ids) | set(details_ids)
     other_widgets = [_widget_summary(wid, titles.get(wid), qs, host)
@@ -355,6 +385,7 @@ def evaluate_discovery(
         "ede_details_widget": details_section,
         "other_widgets": other_widgets,
         "business_filter_review": filter_review,
+        "pivot2_transport": pivot_section,
         "blockers": [b.as_dict() for b in blockers],
         "pending_verification": [
             "Reviewer must confirm the Breakdown widget definition, measure, and filter scope before the parser "

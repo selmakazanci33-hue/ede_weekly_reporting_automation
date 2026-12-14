@@ -107,6 +107,7 @@ th{{background:#f3f5f7}} pre{{margin:0;font-size:12px;white-space:pre-wrap}}
 <p>Source of truth: {_esc(report.get('source_of_truth'))}</p>
 <h2>Blockers</h2><ul>{blockers}</ul>
 <h2>Traffic and network diagnostics (sanitized)</h2>{_pre(report.get('traffic'))}
+<h2>Pivot2 WebSocket transport (sanitized)</h2>{_pre(report.get('pivot2_transport'))}
 <h2>Business filter review</h2>{_flags_html(report.get('business_filter_review', {}))}
 {_pre(report.get('business_filter_review'))}
 <h2>Dashboard filters (definition)</h2>{_pre(report.get('dashboard_filters'))}
@@ -158,7 +159,44 @@ def _network_lines(traffic: Mapping[str, Any]) -> list[str]:
                      f"{' EXCLUDED-BY-ALLOWLIST' if entry['excluded_by_allowlist'] else ''}")
     for ws in network.get("websockets", []):
         lines.append(f"  WebSocket {ws['path']}: sent={ws['frames_sent']} received={ws['frames_received']} "
-                     f"sent-frames-mentioning-targets={ws['sent_frames_mentioning_targets']}")
+                     f"sent-frames-mentioning-targets={ws['sent_frames_mentioning_targets']} "
+                     f"namespaces={ws.get('namespaces', {})}")
+        if ws.get("categories"):
+            lines.append(f"    Frame categories: {ws['categories']}")
+    if "websocket_frames_after_stop" in network:
+        lines.append(f"  WebSocket frames after stop (keep-alives expected): {network['websocket_frames_after_stop']}")
+    return lines
+
+
+def _pivot2_lines(pivot: Mapping[str, Any] | None) -> list[str]:
+    if not pivot:
+        return []
+    lines = ["", f"Pivot2 WebSocket transport: {pivot.get('status')} ({pivot.get('queries_observed')} pivot2 "
+                 f"quer{'y' if pivot.get('queries_observed') == 1 else 'ies'} observed; "
+                 f"paths {pivot.get('transport', {}).get('websocket_paths')}, "
+                 f"namespaces {pivot.get('transport', {}).get('namespaces')})"]
+    query = pivot.get("breakdown_query")
+    if query:
+        definition = query.get("definition", {})
+        lines.append(f"  Breakdown query {query.get('query_id')}: {query.get('attribution')} "
+                     f"({'; '.join(query.get('attribution_reasons', []))}); sent at {query.get('t_ms')} ms")
+        lines.append(f"    Datasource: {definition.get('datasource')}  Options: {definition.get('query_options')}  "
+                     f"Top-level keys: {definition.get('top_level_keys')}")
+        for label in ("dimensions", "measures", "filters"):
+            items = definition.get(label, [])
+            lines.append(f"    {label.title()} ({len(items)}):")
+            lines.extend(_field_line(item) for item in items)
+        for usage in query.get("identifier_usage", []):
+            lines.append(f"    Identifier field {usage['dim']}: {usage['usage']} (agg {usage.get('agg')}, "
+                         f"consumer-level output: {usage['consumer_level_output']})")
+        response = query.get("response", {})
+        lines.append(f"    Response: received={response.get('received')} order={response.get('message_order')} "
+                     f"counts={response.get('message_types')} frames={response.get('frames')} "
+                     f"bytes={response.get('bytes')} finished={response.get('finished')} "
+                     f"error={response.get('error_received')} (values not read)")
+    for other in pivot.get("other_queries", []):
+        lines.append(f"  Other pivot2 query {other.get('query_id')}: {other.get('attribution')}, "
+                     f"{other.get('item_count')} items, response {other.get('response', {}).get('message_order')}")
     return lines
 
 
@@ -200,6 +238,13 @@ def _widget_scroll_lines(widget_scroll: Mapping[str, Any] | None) -> list[str]:
                      f"{sweep['steps']} step(s) ({sweep['steps_moved']} moved, mode {sweep['mode']}), position "
                      f"{sweep['final_position']}/{sweep['max_position']}, {sweep['seconds']} sec -> "
                      f"{sweep['effect']} {sweep['requests_during_sweep']}")
+    for stage, probe in (widget_scroll.get("pivot_dom_probe") or {}).items():
+        if isinstance(probe, Mapping) and probe.get("found"):
+            lines.append(f"  Pivot DOM structure {stage}: elements={probe.get('elements')} "
+                         f"text-leaf-elements={probe.get('text_leaf_elements')} tables={probe.get('tables')} "
+                         f"roles={[r['name'] for r in probe.get('roles', [])]} "
+                         f"top-classes={[c['name'] for c in probe.get('classes', [])[:6]]} "
+                         f"numeric-attributes={probe.get('numeric_attributes')}")
     lines.append(f"  Largest page-level scroll containers ({len(widget_scroll.get('page_scroll_containers', []))}):")
     lines.extend(_container_line(item) for item in widget_scroll.get("page_scroll_containers", [])[:5])
     return lines
@@ -237,6 +282,7 @@ def summary_lines(report: Mapping[str, Any]) -> list[str]:
         if section.get("response_policy") == "NOT_READ":
             lines.append("  Response: NOT READ (consumer-level widget)")
         lines.extend(_definition_lines(section.get("dashboard_definition")))
+    lines.extend(_pivot2_lines(report.get("pivot2_transport")))
     review = report.get("business_filter_review") or {}
     if review:
         lines.append("")
@@ -245,6 +291,8 @@ def summary_lines(report: Mapping[str, Any]) -> list[str]:
             lines.append(f"  - {flag['code']} [{flag['source']}] {flag.get('dim')}: {flag['detail']}")
         for diff in review.get("breakdown_vs_ede_details", []):
             lines.append(f"  - {diff['code']}: {diff['dim']} {diff.get('fields') or diff.get('present_in')}")
+        for entry in review.get("breakdown_dashboard_filter_inheritance", []):
+            lines.append(f"  Dashboard filter {entry['dim']} -> Breakdown: {entry['status']}")
     blockers = report.get("blockers", [])
     lines.append("")
     lines.append("Blockers: none" if not blockers else "Blockers:")

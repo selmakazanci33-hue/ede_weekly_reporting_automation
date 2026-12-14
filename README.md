@@ -7,7 +7,7 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 | Phase | Status |
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
-| 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. **Phase 2A fix (below) needs a live rerun.** |
+| 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2A rerun scrolled correctly but still did not capture the Breakdown; **Phase 2B (below) needs a live rerun.** |
 | 3. Breakdown parser | **Pending.** It is written only after the live discovery output has been reviewed. |
 | 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`). |
 
@@ -31,6 +31,23 @@ Fixes:
 The extraction endpoint allow-list is unchanged. Discovery still sends no request of its own, and it never clicks, types, or submits anything (a static test enforces this), so dashboard filters cannot be changed.
 
 Configuration: Phase 2A adds 13 optional variables with defaults (see `.env.example` and the upgrade block in `WINDOWS_QUICKSTART.md`). No variable was renamed or removed, so existing `.env` files remain valid.
+
+## Phase 2B: pivot2 query transport
+
+The Phase 2A rerun showed that the Breakdown widget is a Sisense `pivot2` widget, that the only REST JAQL request belonged to EDE Details, and that horizontal scrolling produced only WebSocket frames on `/gateway/`.
+
+Confirmed from Sisense's published pivot client (`@sisense/sdk-pivot-query-client`): pivot2 widgets do not use the REST JAQL endpoint. They send their JAQL as a Socket.IO `pivot` message over the `/gateway` WebSocket (namespace `/pivot2`). Results come back as `headers`, `metadata`, `data`, `grand`, and `finish` messages tied to the query by a query id. The REST allow-list therefore never sees the Breakdown query. A second, confirmed defect: the widget id was used to match WebSocket frames only after the initial observation, so the query sent at page load was never counted.
+
+Not yet confirmed (verified only by the next live run): that this dashboard's pivot2 matches the published client, that the pivot query lacks a widget id (so field-signature attribution is needed), that the scrolling frames are keep-alives, and what the nested `turnedOff` flag means.
+
+What Phase 2B adds (passive only):
+- WebSocket frames are classified by structure: direction, size, Engine.IO/Socket.IO packet type, namespace, and event category. Frame text is never stored. Open/connect packets (session ids) and the `csrf` event (XSRF token) are classified without being parsed. Query ids are replaced with a one-way hash.
+- The dashboard's own `pivot` queries are kept in memory from the first moment. At evaluation they are attributed to the Breakdown by widget reference, or by an exact match of rows, columns, and measures (including the aggregation) with the dashboard definition. A query that only partly matches is reported as `PROBABLE` and does not clear the blocker.
+- For the attributed query, the report shows the sanitized definition, how identifier fields are used (`COUNT` of `[enrollment.id]` is an `AGGREGATE_MEASURE`, not consumer-level output), the response message order and completion, and the response type structure. Key names are shown only when they look like protocol keys; response values are never read.
+- The business filter review uses the Breakdown's own pivot query filters when attributed, and lists for each dashboard filter whether the widget definition expects to inherit or ignore it.
+- A structure-only DOM probe of the Breakdown pivot, run only when the widget is located by its verified id. It counts tags, CSS classes, attribute names, and row/column index ranges before and after the horizontal sweep, as evidence for the UI-extraction fallback assessment. It reads no cell text.
+
+Discovery still sends no query of its own, never modifies filters or authentication state, and does not expand the extraction allow-list. No parser exists for pivot2 responses; Phase 3 waits for review of the live structure.
 
 ## Security rules built into the code
 
@@ -111,7 +128,8 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
 | Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 121 run + 1 skipped by default; 125 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (152 test methods total) | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 145 run + 2 skipped groups by default; 152 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

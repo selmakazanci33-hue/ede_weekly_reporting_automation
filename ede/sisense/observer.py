@@ -1,6 +1,8 @@
 """Passive observation of the dashboard's own network traffic.
 
-Event handlers only store Request references, counters, and URL patterns.
+Event handlers only store Request references, counters, URL patterns, and
+structural WebSocket frame records (frame text is never kept; client-sent pivot2
+query JAQL is held in memory for evaluation, like REST JAQL request bodies).
 Bodies, headers, and Request/Response methods are read later from the main
 flow, never inside a handler, and response bodies are only read for the
 aggregate widget.
@@ -21,11 +23,16 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from ede.sisense.endpoints import is_dashboard_definition, parse_jaql_endpoint, unrecognized_query_path
+from ede.sisense.websocket_frames import parse_frame, shape
 
 MAX_QUERY_REQUESTS = 300
 MAX_DEFINITION_REQUESTS = 10
 MAX_RECORDED_PATHS = 50
 MAX_PATTERNS = 100
+MAX_FRAME_RECORDS = 500
+MAX_PIVOT_QUERIES = 30
+MAX_SHAPE_FRAME_BYTES = 2_000_000
+MAX_TIMELINE_FRAMES = 80
 TRACKED_RESOURCE_TYPES = frozenset({"xhr", "fetch", "eventsource", "websocket"})
 
 _DATASOURCE_SEGMENT = re.compile(r"^/api/datasources/[^/]+/")
@@ -60,7 +67,11 @@ class QueryTrafficObserver:
         self._jaql: list[Any] = []
         self._definitions: list[Any] = []
         self._unrecognized: list[str] = []
-        self._websockets: dict[str, dict[str, int]] = {}
+        self._websockets: dict[str, dict[str, Any]] = {}
+        self._frames: list[dict[str, Any]] = []
+        self._frames_truncated = 0
+        self._pivot_queries: list[dict[str, Any]] = []
+        self._pivot_responses: dict[str, dict[str, Any]] = {}
         self._patterns: dict[tuple[str, str], dict[str, Any]] = {}
         self._watch_terms: set[str] = {term for term in watch_terms if term}
         self._in_flight = 0
@@ -72,6 +83,7 @@ class QueryTrafficObserver:
         self._tracked_requests_seen = 0
         self._off_host_requests = 0
         self._events_after_stop = 0
+        self._frames_after_stop = 0
         self._dropped = 0
         self._stopped = False
         self._has_success: bool | None = None
@@ -213,16 +225,57 @@ class QueryTrafficObserver:
                 stats = self._websockets.setdefault(parts.path, {
                     "same_host": int(parts.netloc == self._host), "connections": 0, "frames_sent": 0,
                     "frames_received": 0, "bytes_received": 0, "sent_frames_mentioning_targets": 0,
+                    "categories": Counter(), "namespaces": Counter(),
                 })
                 stats["connections"] += 1
                 self._last_activity = self._clock()
-            websocket.on("framesent", lambda payload: self._on_frame_sent(stats, payload))
-            websocket.on("framereceived", lambda payload: self._on_frame_received(stats, payload))
+            path = path_pattern(parts.path)
+            websocket.on("framesent", lambda payload: self._on_frame_sent(stats, path, payload))
+            websocket.on("framereceived", lambda payload: self._on_frame_received(stats, path, payload))
         except Exception:
             pass
 
-    def _on_frame_sent(self, stats: dict[str, int], payload: Any) -> None:
+    def _offset_ms(self, value: float) -> int | None:
+        return int((value - self._attached_at) * 1000) if self._attached_at is not None else None
+
+    def _record_frame(self, stats: dict[str, Any], path: str, direction: str, payload: Any) -> None:
+        """Structural record only; the frame text is not kept (see websocket_frames)."""
+        info, argument = parse_frame(payload, direction)
+        now = self._clock()
+        info["t_ms"] = self._offset_ms(now)
+        info["path"] = path
+        stats["categories"][f"{direction}:{info['category']}"] += 1
+        if info.get("namespace"):
+            stats["namespaces"][info["namespace"]] += 1
+        if len(self._frames) < MAX_FRAME_RECORDS:
+            self._frames.append(info)
+        else:
+            self._frames_truncated += 1
+        guid = info.get("guid")
+        if info["category"] == "pivot_query" and argument is not None:
+            if len(self._pivot_queries) < MAX_PIVOT_QUERIES:
+                self._pivot_queries.append({"guid": guid, "t_ms": info["t_ms"], "path": path,
+                                            "namespace": info.get("namespace"), "jaql": argument})
+        elif guid and info["category"].startswith("pivot_"):
+            chain = self._pivot_responses.get(guid)
+            if chain is None:
+                if len(self._pivot_responses) >= MAX_PIVOT_QUERIES:
+                    return
+                chain = self._pivot_responses[guid] = {"categories": Counter(), "order": [], "frames": 0,
+                                                       "bytes": 0, "first_ms": info["t_ms"], "shapes": {}}
+            message_type = info["category"][len("pivot_"):]
+            chain["categories"][message_type] += 1
+            if message_type not in chain["order"]:
+                chain["order"].append(message_type)
+            chain["frames"] += 1
+            chain["bytes"] += info["size"]
+            chain["last_ms"] = info["t_ms"]
+            if message_type not in chain["shapes"] and info["size"] <= MAX_SHAPE_FRAME_BYTES:
+                chain["shapes"][message_type] = shape(argument)
+
+    def _on_frame_sent(self, stats: dict[str, Any], path: str, payload: Any) -> None:
         if self._stopped:
+            self._frames_after_stop += 1
             return
         try:
             text = payload if isinstance(payload, str) else bytes(payload).decode("utf-8", "ignore")
@@ -231,17 +284,20 @@ class QueryTrafficObserver:
                 if any(term in text for term in self._watch_terms):
                     stats["sent_frames_mentioning_targets"] += 1
                 self._last_activity = self._clock()
+                self._record_frame(stats, path, "sent", payload)
         except Exception:
             pass
 
-    def _on_frame_received(self, stats: dict[str, int], payload: Any) -> None:
+    def _on_frame_received(self, stats: dict[str, Any], path: str, payload: Any) -> None:
         if self._stopped:
+            self._frames_after_stop += 1
             return
         try:
             with self._lock:
                 stats["frames_received"] += 1
                 stats["bytes_received"] += len(payload) if payload is not None else 0
                 self._last_activity = self._clock()
+                self._record_frame(stats, path, "received", payload)
         except Exception:
             pass
 
@@ -339,6 +395,30 @@ class QueryTrafficObserver:
                 "patterns_truncated": len(self._patterns) >= MAX_PATTERNS,
                 "off_host_requests": self._off_host_requests,
                 "unrecognized_query_endpoints": list(self._unrecognized),
-                "websockets": [{"path": path, **stats} for path, stats in self._websockets.items()],
+                "websockets": [{"path": path, **{k: dict(sorted(v.items())) if isinstance(v, Counter) else v
+                                                 for k, v in stats.items()}}
+                               for path, stats in self._websockets.items()],
+                "websocket_frame_timeline": [dict(frame) for frame in self._frames[:MAX_TIMELINE_FRAMES]],
+                "websocket_frames_recorded": len(self._frames),
+                "websocket_frames_not_recorded": self._frames_truncated,
+                "pivot2_queries_observed": len(self._pivot_queries),
+                "pivot2_response_chains": {guid: _chain_summary(chain) for guid, chain in self._pivot_responses.items()},
                 "events_ignored_after_stop": self._events_after_stop,
+                "websocket_frames_after_stop": self._frames_after_stop,
             }
+
+    def pivot2_evidence(self) -> dict[str, Any]:
+        """Pivot2 queries (client-sent JAQL, in memory only) and response chains keyed by masked query id."""
+        with self._lock:
+            return {
+                "queries": [{**query, "jaql": dict(query["jaql"])} for query in self._pivot_queries],
+                "responses": {guid: {**_chain_summary(chain), "shapes": dict(chain["shapes"])}
+                              for guid, chain in self._pivot_responses.items()},
+                "namespaces": sorted({ns for stats in self._websockets.values() for ns in stats["namespaces"]}),
+                "websocket_paths": sorted(path_pattern(path) for path in self._websockets),
+            }
+
+
+def _chain_summary(chain: dict[str, Any]) -> dict[str, Any]:
+    return {"message_types": dict(chain["categories"]), "order": list(chain["order"]), "frames": chain["frames"],
+            "bytes": chain["bytes"], "first_ms": chain["first_ms"], "last_ms": chain.get("last_ms")}

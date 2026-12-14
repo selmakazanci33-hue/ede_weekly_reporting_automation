@@ -1,0 +1,167 @@
+"""Structural parsing of Socket.IO WebSocket frames (Sisense pivot2 query transport).
+
+Sisense pivot2 widgets query over Socket.IO (WebSocket transport, path ``/gateway``,
+namespace ``/pivot2``): the client emits ``pivot`` with a JSON string
+``{queryGuid, ...widget JAQL}`` and the server answers with events named
+``<type>-<queryGuid>`` (headers, metadata, data, grand, finish, error, ...).
+
+Only structure is extracted: direction, size, Engine.IO/Socket.IO packet types,
+namespace, event category, ack id, and a masked correlation id. Frame text is
+never stored. The ``csrf`` event (its payload carries the XSRF token) and
+connect/open packets (they carry session ids) are classified without parsing
+their bodies. The parsed pivot query (a client-sent JAQL) is returned to the
+caller for in-memory evaluation only, like observed REST JAQL request bodies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+ENGINE_TYPES = {"0": "open", "1": "close", "2": "ping", "3": "pong", "4": "message", "5": "upgrade", "6": "noop"}
+SOCKET_TYPES = {"0": "connect", "1": "disconnect", "2": "event", "3": "ack", "4": "connect_error",
+                "5": "binary_event", "6": "binary_ack"}
+PIVOT_MESSAGE_TYPES = frozenset({"headers", "metadata", "data", "grand", "finish", "error", "totalRows",
+                                 "dataFinish", "dataBars", "rangeMinMax"})
+PIVOT_QUERY_EVENT = "pivot"
+NEVER_PARSED_EVENTS = frozenset({"csrf", "authenticate", "auth", "token", "login"})
+MAX_SHAPE_DEPTH = 4
+MAX_SHAPE_KEYS = 25
+
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_PIVOT_RESPONSE = re.compile(r"^([A-Za-z]+)-(" + _UUID.pattern + r")$")
+_SAFE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:]{0,40}$")
+# Protocol-style key names only (lowercase camelCase); objects keyed by data members
+# (partner/issuer names, numbers) are counted as unlisted keys, never named.
+_SAFE_KEY = re.compile(r"^[a-z_][A-Za-z0-9_]{0,29}$")
+_NAMESPACE = re.compile(r"^/[A-Za-z0-9_-]{1,40}$")
+
+
+def mask(value: Any) -> str:
+    """Stable, non-reversible correlation id for a protocol identifier."""
+    return "id-" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:10]
+
+
+def _event_category(name: Any) -> tuple[str, str | None]:
+    if not isinstance(name, str):
+        return "event:non_string_name", None
+    if name in NEVER_PARSED_EVENTS:
+        return name, None
+    if name == PIVOT_QUERY_EVENT:
+        return "pivot_query", None
+    match = _PIVOT_RESPONSE.match(name)
+    if match and match.group(1) in PIVOT_MESSAGE_TYPES:
+        return f"pivot_{match.group(1)}", mask(match.group(2).lower())
+    if name.startswith("{"):
+        try:
+            inner = json.loads(name).get("eventName")
+        except (ValueError, AttributeError):
+            inner = None
+        return (f"event:{inner}" if isinstance(inner, str) and _SAFE_NAME.match(inner) else "event:json_name"), None
+    stripped = _UUID.sub("", name).strip("-:_.")
+    if stripped and _SAFE_NAME.match(stripped):
+        return f"event:{stripped}", None
+    return "event:unrecognized", None
+
+
+def parse_frame(payload: Any, direction: str) -> tuple[dict[str, Any], Any]:
+    """Return (structural info, event argument kept only for in-memory use by the caller)."""
+    info: dict[str, Any] = {"direction": direction}
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        info.update(kind="binary", size=len(payload), category="binary")
+        return info, None
+    text = payload if isinstance(payload, str) else ""
+    info.update(kind="text", size=len(text.encode("utf-8", "ignore")))
+    if not text or text[0] not in ENGINE_TYPES:
+        info["category"] = "text_other"
+        return info, None
+    info["engine"] = ENGINE_TYPES[text[0]]
+    if text[0] != "4":
+        info["category"] = f"engineio_{info['engine']}"
+        return info, None
+    rest = text[1:]
+    if not rest or rest[0] not in SOCKET_TYPES:
+        info["category"] = "socketio_unknown"
+        return info, None
+    info["socket"] = SOCKET_TYPES[rest[0]]
+    rest = rest[1:]
+    if rest.startswith("/"):
+        namespace, _, rest = rest.partition(",")
+        info["namespace"] = namespace if _NAMESPACE.match(namespace) else "{namespace}"
+    if info["socket"] in ("connect", "disconnect", "connect_error"):
+        info["category"] = f"socketio_{info['socket']}"
+        return info, None
+    ack = re.match(r"\d{1,9}", rest)
+    if ack:
+        info["ack_id"] = int(ack.group(0))
+        rest = rest[ack.end():]
+    if info["socket"] in ("binary_event", "binary_ack"):
+        info["category"] = f"socketio_{info['socket']}"
+        return info, None
+    try:
+        args = json.loads(rest) if rest else None
+    except ValueError:
+        info["category"] = "socketio_unparseable"
+        return info, None
+    if info["socket"] == "ack":
+        info["category"] = "socketio_ack"
+        return info, None
+    if not isinstance(args, list) or not args:
+        info["category"] = "socketio_event_without_name"
+        return info, None
+    category, guid = _event_category(args[0])
+    info["category"] = category
+    if category in NEVER_PARSED_EVENTS:
+        return info, None
+    argument = args[1] if len(args) > 1 else None
+    if category == "pivot_query":
+        query = _json_object(argument)
+        if query is None:
+            return info, None
+        if "queryGuid" in query:
+            info["guid"] = mask(str(query.pop("queryGuid")).lower())
+        return info, query
+    if guid:
+        info["guid"] = guid
+        return info, argument
+    return info, None
+
+
+def _json_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return dict(value) if isinstance(value, dict) else None
+
+
+def shape(value: Any, depth: int = 0) -> Any:
+    """Type structure of a decoded message: key names (safe ones only), types, and array lengths. No values."""
+    if isinstance(value, str) and depth == 0:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        out: dict[str, Any] = {"type": "array", "length": len(value)}
+        if value and depth < MAX_SHAPE_DEPTH:
+            out["first_item"] = shape(value[0], depth + 1)
+        return out
+    if isinstance(value, dict):
+        keys = [k for k in value if isinstance(k, str) and _SAFE_KEY.match(k)]
+        out = {"type": "object", "key_count": len(value), "unlisted_keys": len(value) - min(len(keys), MAX_SHAPE_KEYS)}
+        if depth < MAX_SHAPE_DEPTH:
+            out["keys"] = {k: shape(value[k], depth + 1) for k in keys[:MAX_SHAPE_KEYS]}
+        return out
+    return type(value).__name__
