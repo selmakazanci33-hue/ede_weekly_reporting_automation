@@ -1,0 +1,52 @@
+# Secrets and configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# Authentication state, runtime data, logs, evidence
+runtime/
+auth/
+*storage_state*.json
+*sisense_state*.json
+logs/
+*.log
+
+# Reports and discovery artifacts (may contain internal definitions or data)
+reports/
+data/
+exports/
+
+# Internal data files
+*.csv
+*.xlsx
+*.xls
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+*.parquet
+
+# Browser captures
+*.har
+trace*.zip
+*.png
+*.jpg
+*.webm
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

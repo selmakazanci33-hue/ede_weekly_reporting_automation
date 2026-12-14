@@ -1,0 +1,106 @@
+# Georgia Access — EDE Partner–Issuer Weekly Reporting Automation
+
+This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"** aggregate from the Sisense EDE dashboard. Sisense is the source of truth. The project reuses the Sisense integration that was proven in `oe_trend_pipeline`; the code was copied and adapted here, and the OE project itself is unchanged.
+
+## Current status
+
+| Phase | Status |
+|---|---|
+| 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
+| 2. Discovery command | Built and unit-tested with synthetic traffic. **Must be run on the corporate Windows laptop.** |
+| 3. Breakdown parser | **Pending.** It is written only after the live discovery output has been reviewed. |
+| 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`). |
+
+Nothing in this repository has been tested against live Sisense yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
+
+## Security rules built into the code
+
+- **No stored credentials.** The password is prompted with `getpass` and never stored. The browser session lives under `runtime/auth/` with owner-only permissions on macOS and is git-ignored. Never copy it between machines or users.
+- **No session material in outputs.** Headers forwarded to Sisense come from an allow-list and are taken from the dashboard's own successful request. They are held in memory only. Reports list header *names*, never values. Report writers refuse any key that looks like a cookie, token, or session, and log output is redacted.
+- **EDE Details is consumer-level.** Its response bodies are never read or saved. Only its request definition is described. Filter values on identifier fields (household, application, enrollment, member, SSN, DOB, contact fields) are replaced with counts.
+- **Breakdown safety checks.** The Breakdown response is read only when the widget has a single successful definition and does not group by an identifier field. Its payload is not saved if any identifier filter carries values.
+- **Failure screenshots are off by default** (`EDE_FAILURE_SCREENSHOTS=false`), because a screenshot could capture the EDE Details table.
+- **Pinned endpoint.** Extraction can only call the exact JAQL endpoint recorded by discovery, on the verified host `https://gahixreports.getinsured.com`.
+- **Human approval gate.** A discovered payload is saved as `OBSERVED_PENDING_USER_REVIEW`. It is used only after a reviewer copies its definition fingerprint into `EDE_BREAKDOWN_APPROVED_FINGERPRINT`. If the definition changes later (schema drift), the fingerprint no longer matches and extraction stops.
+
+Use only an organization-approved repository and deployment mechanism. `.gitignore` excludes `.env`, auth state, `runtime/`, `reports/`, logs, CSV/Excel exports, databases, HAR files, traces, and screenshots.
+
+## Windows setup (PowerShell, corporate laptop)
+
+For the step-by-step deployment guide, including expected outputs and troubleshooting, see [WINDOWS_QUICKSTART.md](WINDOWS_QUICKSTART.md).
+
+Prerequisites: Python 3.11–3.14, and Microsoft Edge or Google Chrome installed. Dependencies are pinned to the tested versions (`playwright==1.66.0`, `python-dotenv==1.2.4`). Playwright drives the installed browser and never downloads one, so **do not** run `playwright install`.
+
+```powershell
+cd $HOME\Desktop\playwright-automation\ede_weekly_reporting_automation
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+# If script execution is blocked for this session only:
+#   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+notepad .env
+```
+
+In `.env`, set `EDE_DASHBOARD_URL` to the exact EDE dashboard URL copied from the browser address bar. The dashboard id is read from that URL. Set `SISENSE_EMAIL` only if Sisense shows its own username/password form; it is not needed for external SSO.
+
+Run the offline unit tests:
+
+```powershell
+python -m unittest discover -s tests -t .
+```
+
+## Running discovery (corporate laptop only)
+
+```powershell
+python -m ede check-connection
+python -m ede discover
+```
+
+- `check-connection` opens a headed browser. Complete SSO/MFA in the browser window if prompted (default wait: `SISENSE_SSO_WAIT_SECONDS=300`). It then confirms that the dashboard made a successful JAQL request and that the CSRF header matches the session cookie. It sends no JAQL request of its own.
+- `discover` loads the dashboard, scrolls in controlled steps so below-the-fold widgets load, and records the dashboard's own requests. It writes:
+  - `reports/discovery/ede_widget_discovery.json` and `.html`: dashboard id, widget ids, endpoint, datasource, dimensions, measures, filters, and the Breakdown response structure (keys, headers, counts, and types only; no values).
+  - `runtime/verified/breakdown_widget.json`: the observed Breakdown payload, pending review.
+
+Options:
+- `--interactive` pauses after automatic scrolling so you can scroll manually. Do not change filters during this pause.
+- `--max-scroll-steps N` changes the scroll limit.
+- `--save-aggregate-response` also saves the aggregate Breakdown response to `runtime/private/`. Treat that file as internal data.
+
+Exit codes: `0` complete or partial; `1` blocked or failed; `2` configuration missing; `3` pending phase.
+
+If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with an exact blocker code. For example, `BREAKDOWN_WIDGET_NOT_OBSERVED` comes with hints such as websocket or pivot endpoints seen, or the widget appearing in the dashboard definition without issuing a JAQL request. Nothing is saved in that case.
+
+**Next step:** send the console summary or HTML report for review. It contains no consumer data or credentials. The Phase 3 parser will be written against that observed definition.
+
+## Scheduling prerequisites (not yet verified)
+
+- **Unattended runs** work only while the saved browser session in `runtime/auth/` remains valid. Session lifetime is set by the identity provider and Sisense, and has not been measured.
+- **When the session expires**, SSO/MFA needs a person at a headed browser. Headless mode refuses an SSO page by design. A scheduled job will fail clearly with an authentication error instead of hanging.
+- **A Windows Task Scheduler job** must run as the signed-in user ("Run only when user is logged on") so a browser window can appear and the per-user session file is readable.
+- **Before scheduling**, verify on the corporate laptop how long a saved session survives between runs. Until then, treat weekly runs as operator-attended.
+
+## Tested so far
+
+| Component | Mac (unit tests, mocks, synthetic fixtures) | Corporate laptop (live) |
+|---|---|---|
+| Configuration, redaction, logging | Tested | Pending |
+| Endpoint allow-list, retry, JAQL client status mapping, header forwarding | Tested | Pending |
+| Definition fingerprint, payload store, approval gate, tamper check | Tested | Pending |
+| Traffic observer, evaluation, blockers, response shape, reports | Tested with fake Playwright objects | Pending |
+| Scroll control, auth page classification, CLI dispatch | Tested with fakes | Pending |
+| Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
+| Python 3.13 and 3.14 test runs | Tested (81 tests) | Pending (Windows Python) |
+| Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
+
+Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.
+
+## Layout
+
+```
+ede/
+  cli.py, config.py, logging_setup.py, sanitize.py, files.py
+  sisense/    auth, browser, observer, endpoints, request_metadata, client, retry, fingerprint, validation, models
+  discovery/  runner, check_connection, evaluate, structure, response_shape, scroll, payload_store, report
+tests/        offline unit tests (outbound network blocked), synthetic fixtures
+```
