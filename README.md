@@ -202,7 +202,7 @@ Open question for the business: the live dashboard query currently filters Benef
 
 ## Security rules built into the code
 
-- **No stored credentials.** The password is prompted with `getpass` and never stored. The browser session lives under `runtime/auth/` with owner-only permissions on macOS and is git-ignored. Never copy it between machines or users.
+- **No stored credentials.** The password is read with hidden input only (`ede/console.py`) and never stored, logged, or echoed. Empty entries are refused and the prompt asks again; the clipboard is never read. If hidden input is unavailable the run stops instead of reading visibly. Only one reader owns the terminal at a time. The browser session lives under `runtime/auth/` with owner-only permissions on macOS and is git-ignored. Never copy it between machines or users.
 - **No session material in outputs.** Headers forwarded to Sisense come from an allow-list and are taken from the dashboard's own successful request. They are held in memory only. Reports list header *names*, never values. Report writers refuse any key that looks like a cookie, token, or session, and log output is redacted.
 - **EDE Details is consumer-level.** Its response bodies are never read or saved. Only its request definition is described. Filter values on identifier fields (household, application, enrollment, member, SSN, DOB, contact fields) are replaced with counts.
 - **Breakdown safety checks.** The Breakdown response is read only when the widget has a single successful definition and does not group by an identifier field. Its payload is not saved if any identifier filter carries values.
@@ -283,7 +283,8 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Phase 2C: response envelope variants, response attribution states, concurrent and out-of-order responses, live-like end-to-end artifacts | Tested (190 test methods total) | Response attributed complete (6 frames, no unknown types) |
 | Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | Live profile: structure supported; string cells rejected (addressed in 3A.1) |
 | Phase 3A.1: numeric string categories, profiler/parser agreement, live-shaped 19 x 16 matrix, short/long rows, row counts, truncation indicators, full report generation without values | Tested (258 test methods total) | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 251 run + 2 skipped groups by default; 258 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 3A.2: hidden password prompt (empty-entry reprompt, type-ahead discard, paste beginning with a line end, no trimming, Ctrl+C, no visible fallback, single terminal reader, expired-session recovery); simulated keystrokes, not a real Windows clipboard | Tested (286 test methods total) | **Pending manual Windows check** (WINDOWS_QUICKSTART step 4) |
+| Python 3.13 and 3.14 test runs | Tested: 279 run + 2 skipped groups by default; 286 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

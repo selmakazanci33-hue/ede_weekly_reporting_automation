@@ -15,6 +15,7 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
 EXIT_PENDING = 3
+EXIT_CANCELLED = 130
 
 PENDING_COMMANDS = {
     "extract": "Live extraction of the Breakdown widget",
@@ -101,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
     except MissingVerifiedInformation as exc:
         print(f"STOP: {exc}")
         return EXIT_CONFIG
+    except KeyboardInterrupt:
+        print("\nCancelled by the operator (Ctrl+C).")
+        logger.warning("Run %s cancelled by the operator", run_id)
+        return EXIT_CANCELLED
     except Exception as exc:
         logger.error("Run %s failed: %s: %s", run_id, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else "")
         return EXIT_FAILED

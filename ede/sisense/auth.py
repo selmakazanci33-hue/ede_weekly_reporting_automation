@@ -10,7 +10,6 @@ SSO/MFA, which the operator completes in the headed browser.
 
 from __future__ import annotations
 
-import getpass
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from ede.config import MissingVerifiedInformation, Settings
+from ede.console import SecureInputUnavailable, StdinBusy, prompt_secret
 from ede.files import ensure_private_dir, make_private
 from ede.sisense.browser import launch_browser
 from ede.sisense.models import AuthenticationError, LandingTimeout
@@ -37,7 +37,7 @@ POLL_SECONDS = 0.5
 
 
 def prompt_password() -> str:
-    return getpass.getpass("Sisense password: ")
+    return prompt_secret()
 
 
 @dataclass
@@ -106,6 +106,9 @@ class SisenseAuthenticator:
             logger.info("Authentication successful")
             self._save_state(context)
             return AuthenticatedSession(browser, context, page, self.observer, reused_saved_state=False)
+        except KeyboardInterrupt:
+            browser.close()
+            raise
         except Exception:
             if page is not None:
                 self._capture_failure(page)
@@ -250,9 +253,12 @@ class SisenseAuthenticator:
             ) from exc
 
         logger.info("Login form detected; credentials required")
-        password = self._password_prompt()
+        try:
+            password = self._password_prompt()
+        except (SecureInputUnavailable, StdinBusy) as exc:
+            raise AuthenticationError(str(exc)) from None
         if not password:
-            raise AuthenticationError("Empty password entered")
+            raise AuthenticationError("No password entered")
         try:
             email_field.fill(self._settings.email, timeout=timeouts.short)
             password_field.fill(password, timeout=timeouts.short)

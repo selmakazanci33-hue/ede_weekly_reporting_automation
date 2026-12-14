@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from ede.config import ScrollSettings
+from ede.console import STDIN_HANDOFF_SECONDS, StdinBusy, exclusive_stdin
 
 logger = logging.getLogger(__name__)
 
@@ -543,12 +544,19 @@ def interactive_observe(pump: Pump, observer: Any, timeout_seconds: int, prompt:
     done = threading.Event()
 
     def read_enter() -> None:
+        owned = False
         try:
-            input_fn(prompt)
-        except (EOFError, OSError, RuntimeError):
-            pass
+            with exclusive_stdin("the interactive Enter prompt", wait_seconds=STDIN_HANDOFF_SECONDS):
+                owned = True
+                try:
+                    input_fn(prompt)
+                except (EOFError, OSError, RuntimeError):
+                    pass
+        except StdinBusy:
+            logger.warning("Terminal input is in use; the interactive window ends at its time limit instead of Enter")
         finally:
-            done.set()
+            if owned:
+                done.set()
 
     threading.Thread(target=read_enter, name="ede-interactive-enter", daemon=True).start()
     start = clock()

@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 251 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
+Expected: `Ran 279 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -87,6 +87,27 @@ Recommended: set `EDE_EXPECTED_PLAN_YEAR` to the plan year the report should cov
 
 An Edge window opens. Complete corporate sign-in and MFA in that window. The browser session is then saved under `runtime\auth\` for reuse. That file is private, git-ignored, and must never be copied or shared.
 
+### Password prompt (only when Sisense shows its own login form)
+
+The terminal shows:
+
+```
+Sisense password (paste or type, then press Enter):
+```
+
+Type or paste the password, then press Enter. Nothing is echoed. The prompt submits only when you press Enter on a non-empty entry. An empty Enter, including a line break at the start of a paste, shows `Password cannot be empty. Please try again.` and keeps waiting. Any keys pressed before the prompt appeared are discarded. Ctrl+C cancels the run cleanly (exit code 130). After five empty entries the run stops.
+
+Manual validation (do this once on the corporate laptop in the PyCharm Terminal tab, with a deliberately wrong password so no real credential is used):
+
+1. Copy a test string such as `wrong-Password 1` to the clipboard.
+2. Run `.\.venv\Scripts\python.exe -m ede check-connection` and wait for the password prompt.
+3. Press Enter once without typing: the empty-password message must appear and the prompt must wait again.
+4. Press Ctrl+V: nothing appears, and the prompt must still be waiting (not submitted).
+5. Press Enter: the browser fills the form and Sisense rejects the password (the run then stops with `EDE dashboard did not load after login`). Nothing pasted may appear in the terminal afterwards. If your account locks after few failed attempts, use the real password instead; it is equally never shown or stored.
+6. Run it again and press Ctrl+C at the prompt: `Cancelled by the operator (Ctrl+C).` and the browser closes.
+
+If step 4 shows `Ctrl+V reached the prompt as a key instead of a paste`, paste with right-click or Shift+Insert, or enable Ctrl+V paste in the terminal settings. If the run stops with `Hidden password input is not available in this console`, use the PyCharm Terminal tab, PowerShell, or Windows Terminal (for a PyCharm Run configuration, enable **Emulate terminal in output console**). The password is never read with visible input.
+
 Expected output:
 
 ```
@@ -106,7 +127,7 @@ Connection check
 First update to the Phase 3A.1 code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 251 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 279 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
@@ -144,7 +165,7 @@ Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration mis
 ```powershell
 cd <path-to>\ede_weekly_reporting_automation
 git pull                                                            # organization-approved repository only
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 251 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 279 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
 .\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
 # Only if needed:
@@ -193,6 +214,9 @@ What the reports never contain: response values from EDE Details, identifier fil
 | Corporate sign-in says the device or browser is not compliant / access blocked | Playwright starts a clean browser profile, which conditional-access policy may reject. Stop and report this exact message as a blocker; do not work around the policy. |
 | `SISENSE_LOGIN_EMAIL_SELECTOR` or `SISENSE_EMAIL` requested | Sisense showed its own login form instead of SSO. Set `SISENSE_EMAIL`; the password is prompted in PowerShell and never stored. |
 | `Neither the EDE dashboard nor a sign-in page was detected` | Confirm that the URL opens in a normal browser and that your account can see the dashboard. Increase `SLOW_TIMEOUT` / `VERY_SLOW_TIMEOUT` on a slow network. |
+| Password prompt submits immediately or pasted text appears in the terminal afterwards | Fixed in Phase 3A.2. Confirm the prompt reads `Sisense password (paste or type, then press Enter):`; if it shows the old `Sisense password:` text, update the code. |
+| `Hidden password input is not available in this console` | The console cannot hide input (for example a PyCharm Run window). Use the PyCharm Terminal tab, PowerShell, or Windows Terminal, or enable **Emulate terminal in output console**. |
+| `Terminal input is already in use` | Another prompt still owns the terminal (for example an unanswered interactive Enter prompt). Rerun the command. |
 | Saved session expired | The tool discards it and asks you to sign in again. To force a fresh sign-in: `Remove-Item -Recurse -Force runtime\auth` |
 | `check-connection` shows `CSRF header matches session cookie: False` | Discovery can still run. Note it in the review; it matters later for extraction. |
 
@@ -214,7 +238,7 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 | `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
 | `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
 | Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
-| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (251 tests). |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (279 tests). |
 | `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
 | `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
 | `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |
