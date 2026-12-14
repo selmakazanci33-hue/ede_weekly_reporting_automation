@@ -287,7 +287,7 @@ class AttributionTests(unittest.TestCase):
         query = section["breakdown_query"]
         self.assertEqual(query["response"]["message_order"], ["headers", "data", "grand", "finish"])
         self.assertTrue(query["response"]["finished"])
-        self.assertFalse(query["response"]["values_read"])
+        self.assertFalse(query["response"]["values_recorded"])
         self.assertIn("data", query["response"]["structure"])
         self.assertEqual(len(query["definition"]["measures"]), 1)
         self.assertIsNotNone(jaql)

@@ -22,6 +22,7 @@ from collections import Counter
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
+from ede.extraction.schema import merge_profiles, profile_message
 from ede.sisense.endpoints import is_dashboard_definition, parse_jaql_endpoint, unrecognized_query_path
 from ede.sisense.websocket_frames import OTHER_EVENT, ROOT_NAMESPACE, parse_frame, shape
 
@@ -281,7 +282,8 @@ class QueryTrafficObserver:
                 chain = self._pivot_responses[guid] = {"categories": Counter(), "order": [], "frames": 0,
                                                        "bytes": 0, "first_ms": info["t_ms"], "shapes": {},
                                                        "envelopes": Counter(), "correlation_formats": set(),
-                                                       "binary_attachment_frames": 0}
+                                                       "binary_attachment_frames": 0, "profiles": {},
+                                                       "profiles_skipped": 0}
             known = info["category"] != OTHER_EVENT
             message_type = info["category"][len("pivot_"):] if known else "unknown_type"
             chain["envelopes"][info.get("envelope", "event_name")] += 1
@@ -296,6 +298,11 @@ class QueryTrafficObserver:
             chain["last_ms"] = info["t_ms"]
             if known and message_type not in chain["shapes"] and info["size"] <= MAX_SHAPE_FRAME_BYTES:
                 chain["shapes"][message_type] = shape(argument)
+            if known and info["size"] <= MAX_SHAPE_FRAME_BYTES:
+                chain["profiles"][message_type] = merge_profiles(chain["profiles"].get(message_type),
+                                                                 profile_message(message_type, argument))
+            elif known:
+                chain["profiles_skipped"] += 1
 
     def _on_frame_sent(self, stats: dict[str, Any], path: str, payload: Any) -> None:
         if self._stopped:
@@ -435,7 +442,9 @@ class QueryTrafficObserver:
         with self._lock:
             return {
                 "queries": [{**query, "jaql": dict(query["jaql"])} for query in self._pivot_queries],
-                "responses": {guid: {**_chain_summary(chain), "shapes": dict(chain["shapes"])}
+                "responses": {guid: {**_chain_summary(chain), "shapes": dict(chain["shapes"]),
+                                     "profiles": {k: dict(v) for k, v in chain["profiles"].items()},
+                                     "profiles_skipped": chain["profiles_skipped"]}
                               for guid, chain in self._pivot_responses.items()},
                 "namespaces": sorted({ns for stats in self._websockets.values() for ns in stats["namespaces"]}),
                 "websocket_paths": sorted(path_pattern(path) for path in self._websockets),

@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 183 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
+Expected: `Ran 228 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -103,10 +103,10 @@ Connection check
 
 ## 5. Run discovery
 
-First update to the Phase 2C code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
+First update to the Phase 3A code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 183 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 228 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
@@ -139,19 +139,19 @@ Options:
 
 Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (not yet implemented).
 
-## Final command sequence (Phase 2C)
+## Final command sequence (Phase 3A)
 
 ```powershell
 cd <path-to>\ede_weekly_reporting_automation
 git pull                                                            # organization-approved repository only
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 183 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 228 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
 .\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
 # Only if needed:
 .\.venv\Scripts\python.exe -m ede discover --interactive --max-scroll-steps 25
 ```
 
-Send back the console summary, or `reports\discovery\ede_widget_discovery.html`. Never send anything from `runtime\`.
+Send back the console summary, or `reports\discovery\ede_widget_discovery.html`. Never send anything from `runtime\`. For Phase 3A, the lines to review are `Response schema:`, `Schema profile ...:`, `Extraction:`, `Approval fingerprint:` and `Plan-year filters:`.
 
 ## 6. Expected outputs
 
@@ -214,7 +214,7 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 | `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
 | `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
 | Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
-| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (183 tests). |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (228 tests). |
 | `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
 | `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
 | `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |
@@ -249,6 +249,21 @@ Below the query, `Response attribution: <state>` reports whether the query's own
 In `Frame categories`, `security_handshake` counts the Socket.IO CSRF/authentication messages (their contents are never parsed or recorded) and `event:other` counts events outside the fixed label list. Reports refuse to be written if a WebSocket label is not on that list or a count is not a non-negative integer (`SensitiveOutputError`); report that message if it appears.
 
 `WebSocket frames after stop` counts keep-alive frames that arrived after observation ended. Unlike `events ignored after stop`, a non-zero value here is normal.
+
+### Response schema and extraction readiness (Phase 3A)
+
+Phase 3A adds three lines under the Breakdown query. None of them contains partner names, issuer names or counts.
+
+| Line | Meaning / action |
+|---|---|
+| `Response schema: SCHEMA_MATCHES_SUPPORTED_LAYOUT` | The live response matches the layout the parser supports: one partner level, one issuer level, integer or empty cells, and a complete response. Send the summary; the schema still needs review before approval. |
+| `Response schema: SCHEMA_UNSUPPORTED issues=[...]` | The live layout differs from the published client contract. Typical issue codes are `NESTED_COLUMN_HEADERS`, `UNSUPPORTED_CELL_KINDS`, `ROW_COUNT_MISMATCH` and `RESPONSE_TRUNCATED_LIMIT_REACHED`. Nothing is extracted. Send the summary and the `Schema profile` lines. |
+| `Schema profile <type>: {...}` | Counts only: nodes, labels present, indexes, chunk forms, and cell kinds (`integer`, `null`, `string`, ...). `row-totals-source=True` means Sisense sent row totals; `column-totals-source=False` means there was no `grand` message, so column and grand totals can only be calculated. |
+| `Extraction: DISABLED_PENDING_APPROVAL (eligible for approval: True/False)` | Extraction is off in this version. `True` means the query is confirmed by widget id, the response is complete, and the schema is supported. |
+| `Approval fingerprint: sha256:...` | This value goes in the approval record after review. It changes if any filter, field or layout option changes. Plan-year members are the only exception, because the year is checked separately. |
+| `Plan-year filters: [...]` | The year the dashboard query selected (currently `2025`). |
+
+Do not create `runtime\verified\pivot2_extraction_approval.json` until the review is complete; the README shows its format. `python -m ede extract` still exits with code 3 (`PENDING`).
 
 ### Discovery blockers
 

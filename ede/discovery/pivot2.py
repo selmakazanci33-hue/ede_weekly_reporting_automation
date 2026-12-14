@@ -23,6 +23,7 @@ from typing import Any, Iterable, Mapping
 from ede.discovery import business_filters
 from ede.discovery.definitions import panel_jaqls
 from ede.discovery.structure import _is_identifier, describe_payload, item_role
+from ede.extraction import schema
 from ede.sisense.fingerprint import datasource_identity, split_reference
 
 CONFIRMED_BY_WIDGET_ID = "CONFIRMED_BY_WIDGET_ID"
@@ -165,7 +166,10 @@ def _response_summary(chain: Mapping[str, Any] | None) -> dict[str, Any]:
         "correlation_formats": chain.get("correlation_formats", []),
         "binary_attachment_frames": chain.get("binary_attachment_frames", 0),
         "structure": chain.get("shapes", {}),
-        "values_read": False,
+        "schema_profile": chain.get("profiles", {}),
+        "schema_profile_messages_skipped": chain.get("profiles_skipped", 0),
+        "schema_conformance": schema.conformance(chain.get("profiles"), chain.get("order", [])),
+        "values_recorded": False,
     }
 
 
@@ -215,8 +219,8 @@ def evaluate_pivot2(evidence: Mapping[str, Any] | None, widget: Mapping[str, Any
         "queries_observed": 0,
         "breakdown_query": None,
         "other_queries": [],
-        "note": "Queries are the dashboard's own pivot2 messages, observed passively. Response values are not read; "
-                "only message types, sizes, and type structure are reported.",
+        "note": "Queries are the dashboard's own pivot2 messages, observed passively. Response values are not "
+                "recorded; only message types, sizes, type structure and value-free schema counts are reported.",
     }
     queries = list(queries)
     id_counts: dict[Any, int] = {}
@@ -234,7 +238,8 @@ def evaluate_pivot2(evidence: Mapping[str, Any] | None, widget: Mapping[str, Any
                  "response_attribution": response_attribution(query, level, chain, id_counts)}
         if level == NOT_ATTRIBUTED:
             entry["item_count"] = len(jaql.get("metadata") or []) if isinstance(jaql.get("metadata"), list) else 0
-            entry["response"] = {k: v for k, v in _response_summary(chain).items() if k not in ("structure",)}
+            entry["response"] = {k: v for k, v in _response_summary(chain).items()
+                                 if k not in ("structure", "schema_profile", "schema_conformance")}
             section["other_queries"].append(entry)
             continue
         attributed.append((level, {**entry, "_jaql": jaql, "_chain": chain}))
@@ -257,6 +262,7 @@ def evaluate_pivot2(evidence: Mapping[str, Any] | None, widget: Mapping[str, Any
         chosen["definition"] = definition
         chosen["identifier_usage"] = identifier_usage(jaql)
         chosen["response"] = _response_summary(chosen["_chain"])
+        chosen["extraction_readiness"] = extraction_readiness(jaql, chosen)
         chosen["repeat_queries_with_same_attribution"] = len(attributed) - 1
         chosen["additional_attributed_queries"] = [
             {"query_id": e["query_id"], "t_ms": e["t_ms"], "attribution": e["attribution"],
@@ -283,6 +289,24 @@ def evaluate_pivot2(evidence: Mapping[str, Any] | None, widget: Mapping[str, Any
     else:
         section["status"] = PIVOT2_NOT_OBSERVED
     return section, jaql
+
+
+def extraction_readiness(jaql: Mapping[str, Any], chosen: Mapping[str, Any]) -> dict[str, Any]:
+    """What an operator reviews before writing an approval record; extraction itself stays disabled."""
+    from ede.extraction.approval import definition_fingerprint, filter_summary, year_filters
+
+    filters = filter_summary(jaql)
+    return {
+        "extraction": "DISABLED_PENDING_APPROVAL",
+        "eligible_for_approval": chosen["attribution"] == CONFIRMED_BY_WIDGET_ID
+        and chosen["response_attribution"]["state"] == RESPONSE_COMPLETE
+        and chosen["response"]["schema_conformance"]["status"] == schema.SCHEMA_SUPPORTED,
+        "definition_fingerprint": definition_fingerprint(jaql),
+        "plan_year_filters": [{"dim": f["dim"], "years": f["years"], "member_count": f["member_count"],
+                               "turned_off": f["turned_off"], "exclusion": f["exclusion"]} for f in year_filters(jaql)],
+        "filters_preserved": len(filters),
+        "filters_turned_off": sum(1 for f in filters if f["turned_off"]),
+    }
 
 
 def filter_entries(jaql: Mapping[str, Any] | None) -> list[dict[str, Any]]:

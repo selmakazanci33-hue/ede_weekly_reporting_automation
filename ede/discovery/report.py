@@ -206,7 +206,22 @@ def _pivot2_lines(pivot: Mapping[str, Any] | None) -> list[str]:
                      f"counts={response.get('message_types')} frames={response.get('frames')} "
                      f"bytes={response.get('bytes')} finished={response.get('finished')} "
                      f"error={response.get('error_received')} envelopes={response.get('envelopes')} "
-                     f"correlation-formats={response.get('correlation_formats')} (values not read)")
+                     f"correlation-formats={response.get('correlation_formats')} (values not recorded)")
+        conformance = response.get("schema_conformance") or {}
+        if conformance:
+            lines.append(f"    Response schema: {conformance.get('status')} issues={conformance.get('issues')} "
+                         f"observations={conformance.get('observations')} "
+                         f"row-totals-source={conformance.get('row_totals_source_reported')} "
+                         f"column-totals-source={conformance.get('column_totals_source_reported')}")
+            for kind, profile in (response.get("schema_profile") or {}).items():
+                lines.append(f"      Schema profile {kind}: {profile}")
+        readiness = query.get("extraction_readiness") or {}
+        if readiness:
+            lines.append(f"    Extraction: {readiness.get('extraction')} "
+                         f"(eligible for approval: {readiness.get('eligible_for_approval')})")
+            lines.append(f"      Approval fingerprint: {readiness.get('definition_fingerprint')}")
+            lines.append(f"      Plan-year filters: {readiness.get('plan_year_filters')}; filters preserved: "
+                         f"{readiness.get('filters_preserved')} ({readiness.get('filters_turned_off')} turned off)")
         if query.get("selected_because"):
             lines.append(f"    Selected: {query['selected_because']}")
         for extra in query.get("additional_attributed_queries", []):

@@ -8,8 +8,8 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
 | 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2B live run confirmed the Breakdown's own pivot2 query (`CONFIRMED_BY_WIDGET_ID`) but attributed no response; **Phase 2C (below) needs a live rerun.** |
-| 3. Breakdown parser | **Pending.** It is written only after the live discovery output has been reviewed. |
-| 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`). |
+| 3. Breakdown parser | **Phase 3A built offline** (guarded parser, extraction gate, plan-year snapshots, CSV reconciliation), tested with synthetic data only. The live response schema is profiled by discovery but not yet reviewed, so **extraction stays disabled**. |
+| 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`), including `extract`. |
 
 Live discovery has run on the corporate laptop (sign-in, session reuse, dashboard observation, the Breakdown's pivot2 query and its filters). No extraction has run yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
 
@@ -53,7 +53,7 @@ Discovery still sends no query of its own, never modifies filters or authenticat
 
 ## Phase 2C: pivot2 response attribution
 
-**Confirmed by the Phase 2B live run:** the Breakdown's pivot2 query is attributed by widget id (`CONFIRMED_BY_WIDGET_ID`) on `/gateway/`, namespace `/pivot2`, two queries; datasource MAIN, format pivot, count -1, offset 0, grand totals on; rows `[enrollment_partners.business_name]`, columns `[enrollment.insurer_name]`, measure `COUNT([enrollment.id])` (COUNT, not COUNT DISTINCT); 11 filters. EDE Details was not read. No response was attributed, and 14 received events were classified as `event:other`.
+**Confirmed by the Phase 2B live run:** the Breakdown's pivot2 query is attributed by widget id (`CONFIRMED_BY_WIDGET_ID`) on `/gateway/`, namespace `/pivot2`, two queries; datasource MAIN, format pivot, count -1, offset 0, grand totals on; rows `[enrollment_partners.business_name]`, columns `[enrollment.insurer_name]`, measure `[enrollment.id]` with JAQL `"agg": "count"` (see the aggregation note under Phase 3A); 11 filters. EDE Details was not read. No response was attributed, and 14 received events were classified as `event:other`.
 
 **Confirmed from the Sisense pivot client source:** responses are events named `<type>-<queryGuid>`, and the query takes any `queryGuid` already present in the widget JAQL in preference to a generated UUID. Phase 2B only recognised a strict UUID after the type, so a dashboard-supplied id in another format would leave every response unrecognised. The same synthetic traffic with non-UUID ids reproduces the live symptom exactly on the Phase 2B code (query confirmed, `received=False`) and is attributed after the fix.
 
@@ -68,11 +68,83 @@ What Phase 2C adds (passive only):
 
 **DOM fallback assessment (not activated).** The live structure probe found 2,286 elements, 390 text leaves, 4 tables, `table-grid__cell`/`table-grid__content` classes, and 4,382 px of content width, unchanged before and after the full horizontal sweep. That indicates the pivot renders all columns at once (no horizontal virtualization), which makes a DOM read technically feasible. It remains the second choice: it depends on rendered formatting (thousands separators, truncation, hidden totals), would need row/column header mapping across the 4 tables, and must be reconciled against a manual CSV export. The pivot2 response, once attributed, carries the dashboard's own data and is the recommended source.
 
+## Phase 3A: guarded Pivot2 aggregate parser
+
+**Confirmed live (Phase 2C rerun):** the Breakdown query is `CONFIRMED_BY_WIDGET_ID` with `RESPONSE_ATTRIBUTED_COMPLETE` on `/gateway/`, namespace `/pivot2`, datasource MAIN. The response used opaque correlation ids and the `event_name` envelope, and arrived as 6 frames, 4,669 bytes, in the order `headers, metadata, data, dataFinish, totalRows, finish`. There were 0 unknown types and 0 unmatched chains, and no `grand` message. A second query is only `PROBABLE_BY_FIELD_OVERLAP` with a different definition; it is never extracted or merged.
+
+**Response schema: contract versus confirmed.** The schema below comes from Sisense's published pivot client (`@sisense/sdk-pivot-query-client` 2.37.0, `DataService`, `AbstractDataLoadService`, `tree-structure`). It is a **contract assumption**. The live message order and completion are confirmed; the node layout, cell types and total markers are not. The next discovery run prints a value-free schema profile that confirms or rejects it.
+
+| Message | Contract (assumed until the live profile confirms it) |
+|---|---|
+| `headers` | Column tree. Leaf `value` is the issuer label and leaf `index` is the cell position. A numeric `index` on the root means a server-side row total at that position. |
+| `data` | Wrapped in `{data: ...}`, holding one row node, a list of nodes, or a root wrapper. Each row node is `{value: partner, data: [cells]}`, and the cell for an issuer is `data[leaf.index]`. `{data: []}` only marks the end of a chunk. |
+| `grand` | One rows grand-total node (source column totals). It is absent in the live response. |
+| `dataFinish` / `totalRows` | `rowsCount`; `totalRows` also has `limitReached` (truncated result). |
+
+**Aggregation note.** In Sisense JAQL, `"agg": "count"` is documented as a count of *unique* values, and `"countduplicates"` counts every row. The widget's measure title `# of unique id` is Sisense's default title for that aggregation. The earlier description "COUNT, not COUNT DISTINCT" therefore needs business confirmation. Nothing is substituted: the approval record pins the aggregation exactly as observed, and any other value fails the gate. If `[enrollment.id]` is unique per enrollment row, both aggregations give the same numbers. CSV reconciliation against the widget's own export will show that.
+
+What Phase 3A adds (package `ede/extraction/`, no network access, no WebSocket sends):
+- `schema`: a value-free profile of each response message, computed by the observer as messages arrive. It records node counts, label and index presence, chunk forms and cell kinds (integer, null, fractional, string, object...), never labels or values. A conformance check returns `SCHEMA_MATCHES_SUPPORTED_LAYOUT` or `SCHEMA_UNSUPPORTED` with issue codes. Discovery prints it as `Response schema:` and `Schema profile <type>:`.
+- `parser`: parses one confirmed response into partner × issuer counts. It supports exactly one row level and one column level and fails closed (`ParseError` with a code, never values) on:
+  - nested or partial nodes;
+  - text, fractional, negative or boolean cells;
+  - duplicate labels, rows or chunks;
+  - unmapped cell positions;
+  - an error message, missing `finish`/`dataFinish`, or data after `dataFinish`;
+  - a `rowsCount` mismatch or `limitReached`.
+
+  A missing cell stays missing; it is never turned into zero. Each total is labelled `SOURCE_REPORTED`, `CALCULATED` or `UNAVAILABLE`. Calculated totals are not assumed to equal Sisense totals.
+- `approval`: the extraction gate. Every check is evaluated and reported, and all must pass:
+  - operator approval;
+  - an approval record;
+  - `CONFIRMED_BY_WIDGET_ID` and the widget id;
+  - datasource, rows, columns, and the measure with its exact aggregation;
+  - the definition fingerprint;
+  - business approval of the filter scope;
+  - the exact plan year;
+  - a complete response;
+  - no consumer-level output;
+  - zero EDE Details body reads;
+  - a supported response schema.
+
+  The fingerprint covers every filter exactly except the plan-year members, so one approval covers each plan year while the year is checked separately.
+- `plan_years`: parses `EDE_REPORT_PLAN_YEARS` (for example `2026,2027`). It is **not read by `load_settings`** and stays inactive until the year-selection workflow is verified.
+- `dataset`: builds one snapshot per plan year with the business fields `snapshot_id, snapshot_timestamp, plan_year, ede_partner_name, issuer_name, enrollment_count`, plus a separate lineage file (fingerprint, gate checks, totals availability, missing/zero counts, no credentials or query ids). Snapshots are written once to `runtime/private/snapshots/PY<year>/` and are never overwritten. Their status is `PENDING_RECONCILIATION`. A snapshot can only be built from an approved authorization for the same plan year.
+- `reconcile`: compares a parsed plan year with the same widget's manual CSV export, in long or wide pivot layout. It checks partner and issuer coverage, every cell, missing-versus-zero, duplicate and missing combinations, and row, column and grand totals. Totals the export lacks are marked `NOT_COMPARED`. No snapshot is approved for production use until reconciliation passes.
+- Discovery adds an `Extraction:` block to the Breakdown query. It shows `DISABLED_PENDING_APPROVAL`, whether the query is eligible for approval, the approval fingerprint, the plan-year filters, and the preserved filter count.
+
+Not done in Phase 3A: `python -m ede extract` still exits `PENDING`. Response values are not kept in memory beyond the observer's profiling and are never written. No approval record exists. No live value has been parsed.
+
+**Approval record (after the live schema review).** The operator writes `runtime/verified/pivot2_extraction_approval.json`, a git-ignored file:
+
+```json
+{
+  "widget_id": "<Breakdown widget id from the discovery report>",
+  "datasource": "MAIN",
+  "rows_dimension": "[enrollment_partners.business_name]",
+  "columns_dimension": "[enrollment.insurer_name]",
+  "measure_dimension": "[enrollment.id]",
+  "measure_aggregation": "count",
+  "definition_fingerprint": "<Approval fingerprint from the discovery report>",
+  "business_scope_approved": false
+}
+```
+
+`business_scope_approved` stays `false` until the business approves the permission scope (`PERMISSION_FILTER_NESTED_EXCLUSION`, `turnedOff`) and Application Status has been reviewed in the authorized UI.
+
+**Year-selection workflow (design, not active).**
+1. An operator first confirms manually, in the Sisense UI, that 2026 and 2027 are available in the Benefit Effective Date year filter.
+2. Each plan year is selected by a person through the authorized dashboard UI, as a session-only filter change. The shared dashboard definition is never modified or saved.
+3. The dashboard then sends its own pivot query. The tool observes it passively and never replays or composes queries.
+4. The gate requires the observed year filter to select exactly the requested year (one filter, one member, not turned off, not an exclusion). Each year is extracted, stored and reconciled independently, and years are never combined.
+
+Plan year (the coverage year selected by the Benefit Effective Date filter), benefit effective date, enrollment activity date (not available from this widget; no activity month is inferred) and snapshot timestamp are kept distinct.
+
 ## Requirements: multi-plan-year reporting
 
 Business scope: PY2026 (current year, including the final months of 2026), PY2027 (upcoming year, including Open Enrollment activity in November–December 2026), PY2025 optional historical. Future plan years must not need code changes.
 
-1. No hardcoded plan year; plan years are configuration (planned: `EDE_REPORT_PLAN_YEARS=2026,2027`, **not read by the code yet**).
+1. No hardcoded plan year; plan years are configuration (planned: `EDE_REPORT_PLAN_YEARS=2026,2027`; the parser exists in `ede/extraction/plan_years.py`, but **settings do not read it yet**).
 2. Separate snapshots per plan year, never overwritten: each weekly result is kept with its snapshot timestamp.
 3. Plan year, benefit effective date, enrollment activity date, and snapshot timestamp are distinct fields. Enrollment activity month and benefit effective month are not assumed to be equal.
 4. PY2026 and PY2027 counts are never combined.
@@ -81,14 +153,16 @@ Business scope: PY2026 (current year, including the final months of 2026), PY202
 7. Issuer reports have a separate section per plan year.
 8. Each plan year is reconciled independently against its own Sisense manual CSV export.
 
-Open question for the business: the live dashboard query currently filters Benefit Effective Year 2025. How each plan year is selected (a dashboard per year, a dashboard filter changed by a person, or another approved method) must be decided before Phase 3. Discovery never changes dashboard filters.
+Open question for the business: the live dashboard query currently filters Benefit Effective Year 2025. Phase 3A proposes a person-driven, session-only filter selection (see the year-selection workflow above). It is not active until the business approves it and 2026/2027 availability is confirmed in the UI. Discovery never changes dashboard filters.
 
 ## Roadmap
 
 | Step | Scope | Gate |
 |---|---|---|
-| 2C live rerun | Confirm response attribution and the response structure | Review of the console summary/HTML report |
-| 3 | Aggregate parser for the confirmed pivot2 response structure (partner, issuer, count), with totals handled explicitly | Approved structure and extraction method |
+| 2C live rerun | Confirm response attribution and the response structure | Done: `RESPONSE_ATTRIBUTED_COMPLETE` |
+| 3A | Guarded parser, extraction gate, plan-year snapshots, reconciliation (offline, synthetic) | Done; extraction disabled |
+| 3A live rerun | Live `Response schema:` profile reviewed; approval fingerprint recorded | Review of the discovery report |
+| 3B | Wire `extract`: in-memory response capture for the confirmed query only, gate, parser, snapshot | Approved schema, approval record, business scope approval |
 | 4 | Validation: reconcile each plan year against its manual CSV export; plan-year check of the executed query | CSV exports per plan year |
 | 5 | Multi-plan-year snapshots (`EDE_REPORT_PLAN_YEARS`), append-only history per plan year | Business decision on plan-year selection |
 | 6 | Issuer-specific reports with per-plan-year sections | Approved report layout |
@@ -174,8 +248,9 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
 | Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (166 test methods total, including the Phase 2B.1 end-to-end artifact tests and cross-platform path tests) | Query and filters confirmed live; reports written; response not attributed (addressed in 2C) |
-| Phase 2C: response envelope variants, response attribution states, concurrent and out-of-order responses, live-like end-to-end artifacts | Tested (190 test methods total) | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 183 run + 2 skipped groups by default; 190 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 2C: response envelope variants, response attribution states, concurrent and out-of-order responses, live-like end-to-end artifacts | Tested (190 test methods total) | Response attributed complete (6 frames, no unknown types) |
+| Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | **Pending: live schema profile review** |
+| Python 3.13 and 3.14 test runs | Tested: 228 run + 2 skipped groups by default; 235 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.
@@ -187,5 +262,6 @@ ede/
   cli.py, config.py, logging_setup.py, sanitize.py, files.py
   sisense/    auth, browser, observer, endpoints, request_metadata, client, retry, fingerprint, validation, models
   discovery/  runner, check_connection, evaluate, structure, response_shape, scroll, payload_store, report
+  extraction/ schema, parser, approval, plan_years, dataset, reconcile (Phase 3A, extraction disabled)
 tests/        offline unit tests (outbound network blocked), synthetic fixtures
 ```
