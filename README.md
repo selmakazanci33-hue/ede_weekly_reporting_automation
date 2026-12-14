@@ -8,10 +8,58 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
 | 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2B live run confirmed the Breakdown's own pivot2 query (`CONFIRMED_BY_WIDGET_ID`) but attributed no response; **Phase 2C (below) needs a live rerun.** |
-| 3. Breakdown parser and weekly extract | Parser, approval gate, and `python -m ede run` are built. The run reuses sign-in and passive observation, then parses the approved Pivot2 response in memory. Tested with synthetic frames. **Not yet executed against live Sisense.** |
+| 3. Breakdown parser and weekly extract | Parser, approval gate, and `python -m ede run` are built. The December 14, 2026 snapshot `9eee764aea29` is the live baseline. This closeout regenerated the HTML and Excel from that file and did not start a new Sisense session. |
 | 4–7. Validation, snapshots, reports | `run` writes an immutable snapshot per plan year, an internal HTML dashboard, a master workbook, and one HTML and Excel report per issuer. `extract` and the other old commands still exit with code 3. Scheduling is not installed. |
 
-Live discovery has run on the corporate laptop (sign-in, session reuse, dashboard observation, the Breakdown's pivot2 query and its filters). No extraction has run yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
+Live discovery has run on the corporate laptop (sign-in, session reuse, dashboard observation, the Breakdown's pivot2 query and its filters). The December 14, 2026 weekly reports below were built from snapshot `9eee764aea29`. This closeout did not change extraction or run Sisense again.
+
+## Weekly reports
+
+The weekly report is an internal enrollment-origination view of the approved Sisense widget **Breakdown of Enrollments by EDE and Issuer**. Sisense remains the source. The approved query is datasource `MAIN`, rows `[enrollment_partners.business_name]`, columns `[enrollment.insurer_name]`, and measure `[enrollment.id]` with aggregation `count`. That aggregation is kept as observed. The report does not substitute another aggregation, and it does not read EDE Details or consumer-level records.
+
+The December 14, 2026 snapshot (`9eee764aea29`, plan year 2027) observed these filters:
+
+- Enrollment Status: Enrolled and Pending
+- Enrollee Status: Enrolled and Pending
+- Insurance Type: Health and Dental
+- Benefit Effective Date: 2027-01-01
+- Partner Permission Status: nested exclusion with `turnedOff`, members ACTIVE and INACTIVE, still unresolved
+
+The report is not labeled completed-only, active-only, or a distinct enrollment total. Enrolled and Pending are not split, because this dataset has no separate counts for them.
+
+`python -m ede run` signs in, lets the operator select the plan year in the browser for that session only, observes the dashboard's own query, checks the approval gate, writes an immutable snapshot under `runtime/private/snapshots/`, and then writes the reports. Plan years are never added together. A manual CSV, when supplied with `--reconcile-csv`, is a reconciliation control only.
+
+Reports for one run live in a git-ignored folder `reports/weekly/<UTC stamp>/`:
+
+- `source_data.json` is the canonical row set: snapshot date, plan year, issuer, origination type, origination platform, enrollment count, source system, and snapshot id.
+- `weekly_enrollment_dashboard.html` is a self-contained internal dashboard. It shows the snapshot date, plan year, and Sisense source; KPI cards; observed-cell sums by platform and by issuer; an issuer-by-platform heatmap; a sortable breakdown; plan year, issuer, platform, and search filters; and a reset control. Filtered cards, charts, and the table all use the filtered rows.
+- `weekly_enrollment_report.xlsx` has five sheets: Executive Summary, Issuer x Origination Platform, Platform x Issuer, Source Data, and Validation Summary. Issuer x Origination Platform has issuers on the rows and platforms on the columns. Platform x Issuer is the other way around. Each matrix shows the snapshot date, plan year, snapshot id, numeric and missing counts, and observed-cell row, column, and grand totals. Counts use thousands separators. One HTML file and one workbook are also written per issuer, containing only that issuer.
+
+The observed cell sum adds numeric cells only. It is not a verified distinct-enrollment count. A source null is shown as `missing` and is not stored or totaled as zero. A numeric zero stays zero. If every cell in a row or column is missing, that total stays missing.
+
+Georgia Access Direct is **NOT VERIFIED**. No enrollment count is reported for it, and it is not calculated by subtracting EDE counts from another total.
+
+When the plan year has no earlier snapshot, the comparison says "Baseline snapshot — no previous snapshot available." A later week compares cell by cell with the previous snapshot for that same plan year. A missing count is not compared as zero, and snapshots with different definitions are not combined.
+
+Validation Summary separates the layers. Extraction checks cover the approval gate, the preserved measure, plan-year separation, EDE Details not being read, and the optional CSV control. Reporting checks reopen the HTML and the workbook and compare them with the canonical rows: both matrices, platform totals, issuer totals, the observed cell sum, numeric, missing, and zero counts, duplicate keys, orientation, and plan-year separation. A reporting mismatch is `FAIL`. `python -m ede run` then exits 1 after the files are written.
+
+### Matrix lookup correction
+
+The first Excel matrices keyed each cell as `(platform, issuer)` and looked it up as `(issuer, platform)`. Every lookup missed, so both sheets showed all 304 December 14 cells as `missing`, including 241 cells that have numbers in the source. The sheet names were also reversed relative to their rows and columns. The writer now looks up snapshot id, plan year, issuer, and platform, and the sheet names match that orientation. Duplicate keys raise instead of overwriting a cell. The December 14 files now have 0 cross-output mismatches, 241 numeric cells and 63 missing cells on each matrix, and an observed cell sum of 409,933.
+
+### Regenerate HTML and Excel from an existing snapshot
+
+This rewrites the dashboard and workbook next to an existing `source_data.json`. It does not sign in, query Sisense, or replace the snapshot file. Do not write the JSON back out; leave that file unchanged.
+
+```python
+import json
+from pathlib import Path
+from ede.reporting.pipeline import _write_validated_reports
+
+folder = Path("reports/weekly/20261214_baseline")
+document = json.loads((folder / "source_data.json").read_text(encoding="utf-8"))
+_write_validated_reports(folder, document)
+```
 
 ## Phase 2A: live discovery fix
 
@@ -145,7 +193,7 @@ Matrix integrity:
 
 Totals: the live response has no `grand` message and no root total index, so every total is `CALCULATED_CELL_SUM`, and none comes from the probable second query.
 
-`python -m ede extract` still exits `PENDING`. The weekly path is `python -m ede run`, which keeps the confirmed query's response in memory only long enough to parse it, then discards it. Response values are still never written by discovery. No live value has been parsed on the corporate laptop yet.
+`python -m ede extract` still exits `PENDING`. The weekly path is `python -m ede run`, which keeps the confirmed query's response in memory only long enough to parse it, then discards it. Response values are still never written by discovery. The December 14, 2026 snapshot is the live baseline used by the weekly reports section above.
 
 **Approval record (after the live schema review).** The operator writes `runtime/verified/pivot2_extraction_approval.json`, a git-ignored file:
 
@@ -176,7 +224,7 @@ Plan year (the coverage year selected by the Benefit Effective Date filter), ben
 
 Business scope: PY2026 (current year, including the final months of 2026), PY2027 (upcoming year, including Open Enrollment activity in November–December 2026), PY2025 optional historical. Future plan years must not need code changes.
 
-1. No hardcoded plan year; plan years are configuration (planned: `EDE_REPORT_PLAN_YEARS=2026,2027`; the parser exists in `ede/extraction/plan_years.py`, but **settings do not read it yet**).
+1. No hardcoded plan year. `python -m ede run` reads `EDE_REPORT_PLAN_YEARS` (for example `2027` or `2027,2026`).
 2. Separate snapshots per plan year, never overwritten: each weekly result is kept with its snapshot timestamp.
 3. Plan year, benefit effective date, enrollment activity date, and snapshot timestamp are distinct fields. Enrollment activity month and benefit effective month are not assumed to be equal.
 4. PY2026 and PY2027 counts are never combined.
@@ -295,11 +343,12 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | Live profile: structure supported; string cells rejected (addressed in 3A.1) |
 | Phase 3A.1: numeric string categories, profiler/parser agreement, live-shaped 19 x 16 matrix, short/long rows, row counts, truncation indicators, full report generation without values | Tested (258 test methods total) | **Pending live rerun** |
 | Phase 3A.2: hidden password prompt (empty-entry reprompt, type-ahead discard, paste beginning with a line end, no trimming, Ctrl+C, no visible fallback, single terminal reader, expired-session recovery); simulated keystrokes, not a real Windows clipboard | Tested (286 test methods total) | **Pending manual Windows check** (WINDOWS_QUICKSTART step 4) |
-| Weekly `run`: approved in-memory extract, operator plan-year selection, immutable snapshots, internal HTML dashboard, master workbook, per-issuer HTML and Excel, missing cells kept missing, Georgia Access Direct left NOT VERIFIED | Tested with synthetic frames (299 test methods total) | **Pending live Windows run** |
-| Python 3.13 and 3.14 test runs | Tested: 292 run + 2 skipped groups by default; 299 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Weekly `run`: approved in-memory extract, operator plan-year selection, immutable snapshots, internal HTML dashboard, master workbook, per-issuer HTML and Excel, missing cells kept missing, Georgia Access Direct left NOT VERIFIED | Tested with synthetic frames | December 14, 2026 snapshot `9eee764aea29` reviewed; reports regenerated from that snapshot without a new Sisense session |
+| Reporting-layer matrix lookup, persisted Excel and HTML checks, and a reporting `FAIL` exiting 1 | Tested. Default suite: 298 tests, 2 skipped (`WidgetScrollRealBrowserTests` and `DomProbeRealBrowserTests` when no local headless browser is available) | Same snapshot; both matrices match the source rows |
+| Python 3.13 and 3.14 test runs | Tested: 298 tests with 2 skipped browser classes by default; the browser classes run when a local browser is available (`EDE_TEST_BROWSER_CHANNEL=chrome` on earlier runs) | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
-Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.
+The December 14, 2026 reports were regenerated from snapshot `9eee764aea29` without another Sisense session. A later live week still requires the approval record, including business confirmation of the filter scope, on the corporate laptop.
 
 ## Layout
 
@@ -308,6 +357,7 @@ ede/
   cli.py, config.py, logging_setup.py, sanitize.py, files.py
   sisense/    auth, browser, observer, endpoints, request_metadata, client, retry, fingerprint, validation, models
   discovery/  runner, check_connection, evaluate, structure, response_shape, scroll, payload_store, report
-  extraction/ schema, parser, approval, plan_years, dataset, reconcile (Phase 3A, extraction disabled)
+  extraction/ schema, parser, approval, plan_years, dataset, reconcile
+  reporting/  matrix, excel, html, validation, weekly publish
 tests/        offline unit tests (outbound network blocked), synthetic fixtures
 ```

@@ -18,6 +18,7 @@ from ede.discovery.definitions import DefinitionIndex
 from ede.reporting.excel_report import MASTER_SHEETS, excel_text, write_master
 from ede.reporting.model import NOT_VERIFIED, assess_georgia_access, observed_scope
 from ede.reporting.pipeline import run_observed_session, run_weekly, year_prompt
+from ede.reporting.validate import reporting_failed
 from ede.sisense.observer import QueryTrafficObserver
 from tests.fixtures.synthetic import BREAKDOWN_ID, DASHBOARD_ID, DASHBOARD_URL, HOST
 from tests.test_phase2b_pivot2 import GatewaySocket
@@ -169,6 +170,9 @@ class WeeklyExtractionTests(unittest.TestCase):
         self.assertNotIn("7351", evidence)
         self.assertNotIn("7351", diagnostics)
         self.assertTrue((result["root"] / "runtime" / "private" / "snapshots" / "PY2027").is_dir())
+        self.assertFalse(reporting_failed(result["document"]["validation"]))
+        self.assertTrue(any(item.get("layer") == "reporting" and item["status"] == "PASS"
+                            for item in result["document"]["validation"]))
 
     def test_operator_selects_a_missing_plan_year_and_a_second_year_stays_separate(self):
         frames = query_frames(with_year(live_query(), 2026), ID_A, messages())
@@ -258,7 +262,7 @@ class ReportShapeTests(unittest.TestCase):
         document = {
             "scope": {"statement": "scope", "filters": []},
             "georgia_access_direct": {"status": NOT_VERIFIED, "note": "not a count", "enrollment_count": None},
-            "snapshots": [{"plan_year": 2027, "snapshot_id": "abc", "snapshot_timestamp": "2026-12-14T15:30:00Z",
+            "snapshots": [{"plan_year": 2027, "snapshot_id": "abc123abc123", "snapshot_timestamp": "2026-12-14T15:30:00Z",
                            "reconciliation_status": "NOT_PERFORMED"}],
             "comparisons": [{"plan_year": 2027, "compared": False, "prior_snapshot_id": None, "lines": []}],
             "rows": [{"snapshot_date": "2026-12-14", "plan_year": 2027, "issuer_name": "Issuer",

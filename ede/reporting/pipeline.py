@@ -41,6 +41,8 @@ from ede.extraction.plan_years import PlanYearError, parse_plan_year
 from ede.extraction.reconcile import PASS, ExportFormatError, load_manual_export, reconcile
 from ede.reporting.excel_report import write_issuer_workbooks, write_master
 from ede.reporting.html_report import write_dashboard, write_issuer_pages
+from ede.reporting.matrix import DuplicateCellKey
+from ede.reporting.validate import reporting_failed, reporting_validation
 from ede.reporting.model import (
     DATASET_FIELDS,
     DATASET_LABELS,
@@ -291,12 +293,15 @@ def _publish(settings: Any, extracted: list[dict[str, Any]], coverage: Mapping[s
     directory = _report_directory(settings, observed_at)
     (directory / "source_data.json").write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n",
                                                 encoding="utf-8")
+    try:
+        dashboard, workbook = _write_validated_reports(directory, document)
+    except DuplicateCellKey as exc:
+        raise WeeklyRunError(str(exc)) from exc
     stems = issuer_stems(document["issuers"])
-    dashboard = write_dashboard(directory, document)
-    workbook = write_master(directory, document)
     issuer_html = write_issuer_pages(directory, document, stems)
     issuer_xlsx = write_issuer_workbooks(directory, document, stems)
     failed = any(item["reconciliation"]["status"] == "RECONCILIATION_FAILED" for item in extracted)
+    failed = failed or reporting_failed(document["validation"])
     return {
         "document": document,
         "directory": directory,
@@ -309,30 +314,51 @@ def _publish(settings: Any, extracted: list[dict[str, Any]], coverage: Mapping[s
     }
 
 
+def _write_validated_reports(directory: Path, document: dict[str, Any]) -> tuple[Path, Path]:
+    """Write the dashboard and workbook, then reopen them and record reporting checks.
+
+    ``source_data.json`` is left as written by the caller. A failed reporting
+    check is stored on the document and still leaves the files in place.
+    """
+    dashboard = write_dashboard(directory, document)
+    workbook = write_master(directory, document)
+    checks = reporting_validation(document, workbook, dashboard)
+    document["validation"] = [item for item in document["validation"] if item.get("layer") != "reporting"] + checks
+    dashboard = write_dashboard(directory, document)
+    workbook = write_master(directory, document)
+    confirmed = reporting_validation(document, workbook, dashboard)
+    if reporting_failed(confirmed):
+        document["validation"] = [item for item in document["validation"] if item.get("layer") != "reporting"] + confirmed
+        dashboard = write_dashboard(directory, document)
+        workbook = write_master(directory, document)
+    return dashboard, workbook
+
+
 def _validation(extracted: list[dict[str, Any]], coverage: Mapping[str, Any]) -> list[dict[str, str]]:
     checks = [
-        {"check": "PLAN_YEARS_NOT_COMBINED", "status": "PASS",
+        {"layer": "extraction", "check": "PLAN_YEARS_NOT_COMBINED", "status": "PASS",
          "detail": "Each snapshot contains one plan year. Report matrices are separate."},
-        {"check": "MISSING_CELLS_NOT_ZERO", "status": "PASS",
+        {"layer": "extraction", "check": "MISSING_CELLS_NOT_ZERO", "status": "PASS",
          "detail": "Cells Sisense left empty stay missing. They are not stored or displayed as zero."},
-        {"check": "COMPLETED_ONLY_LABEL", "status": "NOT_APPLIED",
+        {"layer": "extraction", "check": "COMPLETED_ONLY_LABEL", "status": "NOT_APPLIED",
          "detail": "The extract is not labeled completed-only. Business confirmation is required before that label."},
-        {"check": "ACTIVE_ONLY_LABEL", "status": "NOT_APPLIED",
+        {"layer": "extraction", "check": "ACTIVE_ONLY_LABEL", "status": "NOT_APPLIED",
          "detail": "The extract is not labeled active-only. Partner Permission Status remains an observed filter, "
                    "including a nested exclusion or turnedOff flag when present."},
-        {"check": "EDE_DETAILS_NOT_READ", "status": "PASS",
+        {"layer": "extraction", "check": "EDE_DETAILS_NOT_READ", "status": "PASS",
          "detail": f"{DETAILS_BODY_READS} EDE Details response bodies were read."},
-        {"check": "MEASURE_PRESERVED", "status": "PASS",
+        {"layer": "extraction", "check": "MEASURE_PRESERVED", "status": "PASS",
          "detail": "The approved measure aggregation was not substituted. Cell sums are not verified distinct totals."},
-        {"check": "GEORGIA_ACCESS_DIRECT", "status": coverage["status"], "detail": coverage["note"]},
-        {"check": "MANUAL_CSV_IS_NOT_THE_SOURCE", "status": "PASS",
+        {"layer": "extraction", "check": "GEORGIA_ACCESS_DIRECT", "status": coverage["status"], "detail": coverage["note"]},
+        {"layer": "extraction", "check": "MANUAL_CSV_IS_NOT_THE_SOURCE", "status": "PASS",
          "detail": "Counts come from the current Sisense query. A CSV, when supplied, is only a reconciliation control."},
     ]
     for item in extracted:
         names = ", ".join(check["check"] for check in item["authorization"].checks)
-        checks.append({"check": f"EXTRACTION_GATE_PY{item['plan_year']}", "status": "PASS", "detail": names})
-        checks.append({"check": f"RECONCILIATION_PY{item['plan_year']}", "status": item["reconciliation"]["status"],
-                       "detail": item["reconciliation"]["detail"]})
+        checks.append({"layer": "extraction", "check": f"EXTRACTION_GATE_PY{item['plan_year']}", "status": "PASS",
+                       "detail": names})
+        checks.append({"layer": "extraction", "check": f"RECONCILIATION_PY{item['plan_year']}",
+                       "status": item["reconciliation"]["status"], "detail": item["reconciliation"]["detail"]})
     return checks
 
 
@@ -404,6 +430,14 @@ def run_weekly(settings: Any, *, reconcile_csvs: list[str] | None = None,
         return EXIT_FAILED
     _print_summary(result)
     if not result["ok"]:
-        print("STOP: a manual CSV control did not match the Sisense extract. Reports were written for review.")
+        reporting = [item for item in result["document"]["validation"]
+                     if item.get("layer") == "reporting" and item.get("status") == "FAIL"]
+        if reporting:
+            print("STOP: reporting validation failed. Reports were written for review.")
+            for item in reporting:
+                print(f"  {item['check']}: {item['detail']}")
+        csv_failed = any(item.get("status") == "RECONCILIATION_FAILED" for item in result["document"]["validation"])
+        if csv_failed:
+            print("STOP: a manual CSV control did not match the Sisense extract. Reports were written for review.")
         return EXIT_FAILED
     return EXIT_OK
