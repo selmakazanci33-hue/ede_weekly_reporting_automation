@@ -211,6 +211,8 @@ def _pivot2_lines(pivot: Mapping[str, Any] | None) -> list[str]:
         if conformance:
             lines.append(f"    Response schema: {conformance.get('status')} issues={conformance.get('issues')} "
                          f"observations={conformance.get('observations')} "
+                         f"rejected-cell-formats={conformance.get('rejected_cell_formats')} "
+                         f"truncation-check={conformance.get('truncation_check')} "
                          f"row-totals-source={conformance.get('row_totals_source_reported')} "
                          f"column-totals-source={conformance.get('column_totals_source_reported')}")
             for kind, profile in (response.get("schema_profile") or {}).items():

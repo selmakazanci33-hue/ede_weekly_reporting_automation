@@ -93,7 +93,7 @@ What Phase 3A adds (package `ede/extraction/`, no network access, no WebSocket s
   - an error message, missing `finish`/`dataFinish`, or data after `dataFinish`;
   - a `rowsCount` mismatch or `limitReached`.
 
-  A missing cell stays missing; it is never turned into zero. Each total is labelled `SOURCE_REPORTED`, `CALCULATED` or `UNAVAILABLE`. Calculated totals are not assumed to equal Sisense totals.
+  A missing cell stays missing; it is never turned into zero. Each total is labelled `SOURCE_REPORTED`, `CALCULATED_CELL_SUM` or `UNAVAILABLE`. Calculated totals are not assumed to equal Sisense totals; with a distinct-count measure, a cell sum is not a verified distinct enrollment total.
 - `approval`: the extraction gate. Every check is evaluated and reported, and all must pass:
   - operator approval;
   - an approval record;
@@ -113,7 +113,39 @@ What Phase 3A adds (package `ede/extraction/`, no network access, no WebSocket s
 - `reconcile`: compares a parsed plan year with the same widget's manual CSV export, in long or wide pivot layout. It checks partner and issuer coverage, every cell, missing-versus-zero, duplicate and missing combinations, and row, column and grand totals. Totals the export lacks are marked `NOT_COMPARED`. No snapshot is approved for production use until reconciliation passes.
 - Discovery adds an `Extraction:` block to the Breakdown query. It shows `DISABLED_PENDING_APPROVAL`, whether the query is eligible for approval, the approval fingerprint, the plan-year filters, and the preserved filter count.
 
-Not done in Phase 3A: `python -m ede extract` still exits `PENDING`. Response values are not kept in memory beyond the observer's profiling and are never written. No approval record exists. No live value has been parsed.
+### Phase 3A.1: numeric string cells
+
+**Confirmed live:** the response arrived complete, with the expected sequence, and was profiled:
+- **Headers:** 16 issuer leaves with distinct integer indexes; no root total index.
+- **Data:** 19 partner rows with no nested or partial nodes; maximum row length 16.
+- **Cells:** 304 in total (243 strings, 61 nulls). Both row counts were 19, and `limitReached` was absent.
+
+The only issue was `UNSUPPORTED_CELL_KINDS`, because Phase 3A accepted JSON numbers only.
+
+**Confirmed from the client source:** `DataService.postProcessData` wraps each raw cell as `{value}` without parsing it, and leaves formatting to the widget's format handlers. The client therefore neither establishes nor normalizes the string format. **Not yet known:** whether all 243 strings are canonical integers. The next run reports their categories.
+
+Shared rule (`ede/extraction/numeric.py`), used by both the schema profile and the parser:
+
+| Accepted | Rejected (category reported, value never recorded) |
+|---|---|
+| `"0"`, `"123"`, `"27563"`: ASCII digits, no sign, no leading zero, no whitespace or separators, at most `999999999` (`MAX_COUNT`) | Leading zeros (`"007"`) |
+| JSON integers and integral floats from 0 to `MAX_COUNT` | Grouped integers (`"27,563"`, `"1.234.567"`) |
+| `null`: a missing cell, never zero | Decimals (`"12.0"`, `"12.5"`), negatives (`"-5"`), signed positives (`"+5"`) |
+| | Scientific notation (`"1e3"`) and non-finite values (`"NaN"`, `"Infinity"`) |
+| | Empty, whitespace-only and padded strings (`""`, `" "`, `" 12"`) |
+| | Non-ASCII digits, other strings (`"N/A"`, `"12abc"`, `"1_000"`), out-of-range values, booleans and objects |
+
+Characters are never stripped. A grouped or decimal format would be supported only after it is verified and explicitly approved.
+
+Matrix integrity:
+- Column indexes must be unique and contiguous.
+- Every row must have exactly the header's number of cell positions. Short and long rows are both rejected, even when the maximum row length looks right.
+- The `totalRows` message and both row counts are required, and the row counts must match. An absent `limitReached` is reported as `LIMIT_REACHED_NOT_REPORTED` and never read as false; the client itself detects truncation by comparing the row counts.
+- Unknown or unsupported message types (`dataBars`, `rangeMinMax`), and any message after `finish`, make the schema unsupported.
+
+Totals: the live response has no `grand` message and no root total index, so every total is `CALCULATED_CELL_SUM`, and none comes from the probable second query.
+
+Not done in Phase 3A/3A.1: `python -m ede extract` still exits `PENDING`. Response values are not kept in memory beyond the observer's profiling and are never written. No approval record exists. No live value has been parsed.
 
 **Approval record (after the live schema review).** The operator writes `runtime/verified/pivot2_extraction_approval.json`, a git-ignored file:
 
@@ -249,8 +281,9 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
 | Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (166 test methods total, including the Phase 2B.1 end-to-end artifact tests and cross-platform path tests) | Query and filters confirmed live; reports written; response not attributed (addressed in 2C) |
 | Phase 2C: response envelope variants, response attribution states, concurrent and out-of-order responses, live-like end-to-end artifacts | Tested (190 test methods total) | Response attributed complete (6 frames, no unknown types) |
-| Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | **Pending: live schema profile review** |
-| Python 3.13 and 3.14 test runs | Tested: 228 run + 2 skipped groups by default; 235 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | Live profile: structure supported; string cells rejected (addressed in 3A.1) |
+| Phase 3A.1: numeric string categories, profiler/parser agreement, live-shaped 19 x 16 matrix, short/long rows, row counts, truncation indicators, full report generation without values | Tested (258 test methods total) | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 251 run + 2 skipped groups by default; 258 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

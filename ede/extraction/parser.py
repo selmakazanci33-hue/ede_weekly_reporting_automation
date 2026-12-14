@@ -3,9 +3,14 @@
 Input is the ordered list of ``(message_type, argument)`` pairs the dashboard
 received for a single confirmed query (see ``schema`` for the contract). The
 supported layout is exactly one row level (EDE partner) and one column level
-(issuer) with a single COUNT measure. Anything else (nested headers, partial
-nodes, non-numeric or fractional cells, duplicate rows or labels, unmapped cell
-positions, truncated or incomplete responses) raises ``ParseError``.
+(issuer) with a single COUNT measure. Cells are accepted only by the shared
+``numeric`` rule (the one the schema profile reports). Anything else (nested
+headers, partial nodes, rejected cell formats, non-contiguous column indexes,
+rows with missing or extra cell positions, duplicate rows or labels, missing
+row counts, truncated or incomplete responses) raises ``ParseError``.
+
+Calculated totals (``CALCULATED_CELL_SUM``) add cells; with a distinct-count
+measure they are not verified distinct enrollment totals.
 
 Error messages carry a code and structural counts only, never labels or values.
 A missing cell (``None``) stays missing; it is never turned into zero.
@@ -16,14 +21,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from ede.extraction import schema
+from ede.extraction import numeric, schema
 
 SOURCE_REPORTED = "SOURCE_REPORTED"
-CALCULATED = "CALCULATED"
+CALCULATED = "CALCULATED_CELL_SUM"
 UNAVAILABLE = "UNAVAILABLE"
 
-REQUIRED_TYPES = ("headers", "data", "dataFinish", "finish")
-SUPPORTED_TYPES = frozenset({"headers", "metadata", "data", "grand", "dataFinish", "totalRows", "finish"})
+REQUIRED_TYPES = schema.REQUIRED_MESSAGE_TYPES
+SUPPORTED_TYPES = schema.SUPPORTED_MESSAGE_TYPES
 
 
 class ParseError(ValueError):
@@ -75,16 +80,17 @@ def _label(node: Mapping[str, Any], what: str) -> str:
 
 
 def _count(value: Any, position: str) -> int | None:
-    kind = schema.cell_kind(value)
-    if kind == "null":
-        return None
-    if kind in ("integer", "integral_float"):
-        return int(value)
-    if kind == "negative":
+    """The same rule as the schema profile (``numeric``); the error names the category, never the value."""
+    category, count = numeric.to_count(value)
+    if category in numeric.ACCEPTED:
+        return count
+    if category == "negative":
         raise ParseError("NEGATIVE_COUNT", position)
-    if kind == "fractional":
+    if category == "fractional":
         raise ParseError("NON_INTEGER_COUNT", position)
-    raise ParseError("UNSUPPORTED_CELL_FORMAT", f"{position}: {kind}")
+    if category in ("integer_out_of_range", "string_integer_out_of_range"):
+        raise ParseError("COUNT_OUT_OF_RANGE", f"{position}: {category}")
+    raise ParseError("UNSUPPORTED_CELL_FORMAT", f"{position}: {category}")
 
 
 def _check_sequence(messages: Sequence[tuple[str, Any]]) -> list[str]:
@@ -135,6 +141,9 @@ def _columns(payload: Any) -> tuple[list[tuple[str, int]], int | None]:
     grand_index = schema.header_grand_index(payload)
     if grand_index is not None and grand_index in {index for _, index in columns}:
         raise ParseError("GRAND_TOTAL_INDEX_COLLIDES_WITH_COLUMN")
+    positions = {index for _, index in columns} | ({grand_index} if grand_index is not None else set())
+    if positions != set(range(len(positions))):
+        raise ParseError("NON_CONTIGUOUS_COLUMN_INDEXES")
     return columns, grand_index
 
 
@@ -165,6 +174,10 @@ def _rows(chunks: Sequence[Any]) -> list[tuple[str, list[Any]]]:
     return rows
 
 
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _sum(values: Sequence[int | None]) -> Total:
     present = [v for v in values if v is not None]
     return Total(sum(present) if present else None, CALCULATED, len(values) - len(present))
@@ -182,19 +195,20 @@ def parse_aggregate(messages: Sequence[tuple[str, Any]]) -> ParsedAggregate:
 
     columns, grand_index = _columns(by_type["headers"])
     rows = _rows([payload for kind, payload in decoded if kind == "data"])
-    known_positions = {index for _, index in columns} | ({grand_index} if grand_index is not None else set())
+    expected_length = len(columns) + (1 if grand_index is not None else 0)
 
     cells: list[Cell] = []
     row_totals: dict[str, Total] = {}
     for partner, values in rows:
-        unmapped = [i for i, v in enumerate(values) if i not in known_positions and v is not None]
-        if unmapped:
-            raise ParseError("UNMAPPED_CELL_POSITIONS", f"{len(unmapped)} position(s)")
         counts = []
         for issuer, index in columns:
             count = _count(values[index] if index < len(values) else None, f"row {len(row_totals)} col {index}")
             counts.append(count)
             cells.append(Cell(partner, issuer, count))
+        if len(values) > expected_length:
+            raise ParseError("UNMAPPED_CELL_POSITIONS", f"{len(values) - expected_length} position(s)")
+        if len(values) < expected_length:
+            raise ParseError("MISSING_CELL_POSITIONS", f"{expected_length - len(values)} position(s)")
         calculated = _sum(counts)
         if grand_index is not None and grand_index < len(values) and values[grand_index] is not None:
             row_totals[partner] = Total(_count(values[grand_index], "row total"), SOURCE_REPORTED,
@@ -222,16 +236,17 @@ def parse_aggregate(messages: Sequence[tuple[str, Any]]) -> ParsedAggregate:
         grand_total = Total(None, UNAVAILABLE)
 
     finish = by_type.get("dataFinish") if isinstance(by_type.get("dataFinish"), Mapping) else {}
-    reported = finish.get("rowsCount") if isinstance(finish.get("rowsCount"), int) else None
-    if reported is not None and reported != len(rows):
+    total_rows = by_type.get("totalRows") if isinstance(by_type.get("totalRows"), Mapping) else {}
+    reported, total = finish.get("rowsCount"), total_rows.get("rowsCount")
+    if not _is_count(reported) or not _is_count(total):
+        raise ParseError("ROW_COUNT_NOT_REPORTED")
+    if reported != len(rows):
         raise ParseError("ROW_COUNT_MISMATCH", f"reported {reported}, parsed {len(rows)}")
-    observations = [] if reported is not None else ["DATA_FINISH_WITHOUT_ROW_COUNT"]
-    total_rows = by_type.get("totalRows") if isinstance(by_type.get("totalRows"), Mapping) else None
-    if total_rows is not None:
-        if total_rows.get("limitReached") is True:
-            raise ParseError("RESPONSE_TRUNCATED_LIMIT_REACHED")
-        if isinstance(total_rows.get("rowsCount"), int) and total_rows["rowsCount"] != len(rows):
-            raise ParseError("RESPONSE_TRUNCATED_ROW_COUNT", f"total {total_rows['rowsCount']}, parsed {len(rows)}")
+    if total_rows.get("limitReached") is True:
+        raise ParseError("RESPONSE_TRUNCATED_LIMIT_REACHED")
+    if total != len(rows):
+        raise ParseError("RESPONSE_TRUNCATED_ROW_COUNT", f"total {total}, parsed {len(rows)}")
+    observations = [] if isinstance(total_rows.get("limitReached"), bool) else ["LIMIT_REACHED_NOT_REPORTED"]
     return ParsedAggregate(
         partners=[name for name, _ in rows], issuers=issuers, cells=cells, row_totals=row_totals,
         column_totals=column_totals, grand_total=grand_total, rows_count_reported=reported,

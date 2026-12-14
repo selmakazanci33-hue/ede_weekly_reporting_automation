@@ -16,14 +16,21 @@ until a live schema profile confirms it:
 * ``dataFinish`` / ``totalRows``: ``rowsCount``; ``totalRows`` also carries
   ``queryRowsCount`` and ``limitReached`` (the result was truncated).
 
-A profile counts structure (node counts, label/index presence, cell kinds); it
+A profile counts structure (node counts, label/index presence, row lengths, and
+cell formats from ``numeric.classify``, the same rule the parser applies); it
 never keeps labels or cell values, so it is safe for discovery reports.
+
+Truncation: the client detects a limited result by comparing the ``totalRows``
+and ``dataFinish`` row counts; an absent ``limitReached`` is reported as not
+reported, never read as false.
 """
 
 from __future__ import annotations
 
 import json
 from typing import Any, Mapping, Sequence
+
+from ede.extraction import numeric
 
 CONTRACT_SOURCE = "@sisense/sdk-pivot-query-client 2.37.0 (DataService, AbstractDataLoadService, tree-structure)"
 ROOT_MARKER = "$*$root$*$"
@@ -33,13 +40,16 @@ NODE_KEYS = frozenset({
     "columnsCount", "totalColumnsCount",
 })
 CELL_KINDS = ("integer", "integral_float", "fractional", "negative", "null", "string", "boolean", "object")
-UNSUPPORTED_CELL_KINDS = ("string", "boolean", "object")
 
 SCHEMA_SUPPORTED = "SCHEMA_MATCHES_SUPPORTED_LAYOUT"
 SCHEMA_UNSUPPORTED = "SCHEMA_UNSUPPORTED"
 SCHEMA_NOT_OBSERVED = "SCHEMA_NOT_OBSERVED"
 
 _MAX_DEPTH = 32
+_MAX_KEYS = frozenset({"max_depth", "max_data_length", "expected_row_length"})
+SUPPORTED_MESSAGE_TYPES = frozenset({"headers", "metadata", "data", "grand", "dataFinish", "totalRows", "finish"})
+REQUIRED_MESSAGE_TYPES = ("headers", "data", "dataFinish", "totalRows", "finish")
+_OUT_OF_RANGE = frozenset({"integer_out_of_range", "string_integer_out_of_range"})
 
 
 def decode(argument: Any) -> tuple[bool, Any]:
@@ -138,7 +148,13 @@ def _headers_profile(payload: Any) -> dict[str, Any]:
     if children is not None:
         _leaves(children, 1, leaves, stats)
     indexes = [node["index"] for node, _ in leaves if _is_int(node.get("index"))]
+    grand = header_grand_index(payload)
+    positions = indexes + ([grand] if grand is not None else [])
+    expected = max(positions) + 1 if positions and min(positions) >= 0 else 0
     return {
+        "expected_row_length": expected,
+        "indexes_contiguous": bool(positions) and len(set(positions)) == len(positions)
+        and set(positions) == set(range(expected)),
         "root": "array" if isinstance(payload, list) else "object" if isinstance(payload, Mapping) else "other",
         "root_has_children": children is not None,
         "root_marker": isinstance(payload, Mapping) and payload.get("value") == ROOT_MARKER,
@@ -161,7 +177,8 @@ def _data_profile(payload: Any) -> dict[str, Any]:
         "wrapped": int(wrapped), "arrays": int(isinstance(payload["data"] if wrapped else payload, list)),
         "unusable_messages": int(nodes is None), "row_nodes": 0, "end_markers": 0, "non_object_nodes": 0,
         "rows_with_text_label": 0, "rows_with_children": 0, "rows_with_data_array": 0, "partial_nodes": 0,
-        "unrecognized_node_keys": 0, "max_data_length": 0, "cell_kinds": dict.fromkeys(CELL_KINDS, 0),
+        "unrecognized_node_keys": 0, "min_data_length": None, "max_data_length": 0,
+        "cell_kinds": dict.fromkeys(CELL_KINDS, 0), "cell_formats": dict.fromkeys(numeric.CATEGORIES, 0),
     }
     for node in nodes or []:
         if not isinstance(node, Mapping):
@@ -179,8 +196,11 @@ def _data_profile(payload: Any) -> dict[str, Any]:
         if isinstance(cells, list):
             profile["rows_with_data_array"] += 1
             profile["max_data_length"] = max(profile["max_data_length"], len(cells))
+            shortest = profile["min_data_length"]
+            profile["min_data_length"] = len(cells) if shortest is None else min(shortest, len(cells))
             for cell in cells:
                 profile["cell_kinds"][cell_kind(cell)] += 1
+                profile["cell_formats"][numeric.classify(cell)] += 1
     return profile
 
 
@@ -220,10 +240,14 @@ def merge_profiles(first: Mapping[str, Any] | None, second: Mapping[str, Any]) -
         return dict(second)
     merged = dict(first)
     for key, value in second.items():
-        if key in ("max_depth", "max_data_length"):
+        if key in _MAX_KEYS:
             merged[key] = max(merged.get(key, 0), value)
-        elif key == "cell_kinds":
-            merged[key] = {k: merged.get(key, {}).get(k, 0) + value.get(k, 0) for k in CELL_KINDS}
+        elif key == "min_data_length":
+            known = [v for v in (merged.get(key), value) if v is not None]
+            merged[key] = min(known) if known else None
+        elif key in ("cell_kinds", "cell_formats"):
+            names = CELL_KINDS if key == "cell_kinds" else numeric.CATEGORIES
+            merged[key] = {k: merged.get(key, {}).get(k, 0) + value.get(k, 0) for k in names}
         elif isinstance(value, int) and not isinstance(value, bool) and key not in ("rows_count",):
             merged[key] = merged.get(key, 0) + value
         else:
@@ -239,7 +263,8 @@ def conformance(profiles: Mapping[str, Mapping[str, Any]] | None,
         return {"status": SCHEMA_NOT_OBSERVED, "issues": [], "observations": [], "contract": CONTRACT_SOURCE}
     issues: list[str] = []
     observations: list[str] = []
-    for kind in ("headers", "data", "dataFinish", "finish"):
+    rejected: dict[str, int] = {}
+    for kind in REQUIRED_MESSAGE_TYPES:
         if kind not in profiles:
             issues.append(f"MISSING_{kind.upper()}_MESSAGE")
     if "error" in profiles:
@@ -247,8 +272,14 @@ def conformance(profiles: Mapping[str, Mapping[str, Any]] | None,
     if any(p.get("undecodable") for p in profiles.values()):
         issues.append("UNDECODABLE_MESSAGE")
     order = list(message_order)
+    if "unknown_type" in order:
+        issues.append("UNKNOWN_MESSAGE_TYPES")
+    if any(kind not in SUPPORTED_MESSAGE_TYPES | {"error", "unknown_type"} for kind in set(order) | set(profiles)):
+        issues.append("UNSUPPORTED_MESSAGE_TYPE")
     if "headers" in order and "data" in order and order.index("data") < order.index("headers"):
         issues.append("DATA_BEFORE_HEADERS")
+    if order and "finish" in order and order[-1] != "finish":
+        issues.append("MESSAGES_AFTER_FINISH")
     headers = profiles.get("headers") or {}
     if headers:
         if headers.get("messages", 0) > 1:
@@ -265,6 +296,8 @@ def conformance(profiles: Mapping[str, Mapping[str, Any]] | None,
             issues.append("COLUMN_LEAF_WITHOUT_LABEL")
         if headers.get("non_object_nodes") or headers.get("partial_nodes"):
             issues.append("UNSUPPORTED_HEADER_NODES")
+        if headers.get("leaf_nodes") and not headers.get("indexes_contiguous"):
+            issues.append("NON_CONTIGUOUS_COLUMN_INDEXES")
         if headers.get("unrecognized_node_keys"):
             observations.append("HEADER_NODES_HAVE_UNRECOGNIZED_KEYS")
     data = profiles.get("data") or {}
@@ -280,25 +313,39 @@ def conformance(profiles: Mapping[str, Mapping[str, Any]] | None,
             issues.append("ROW_WITHOUT_LABEL")
         if data.get("rows_with_data_array", 0) != rows:
             issues.append("ROW_WITHOUT_CELL_ARRAY")
-        kinds = data.get("cell_kinds") or {}
-        if any(kinds.get(k) for k in UNSUPPORTED_CELL_KINDS):
-            issues.append("UNSUPPORTED_CELL_KINDS")
-        if kinds.get("fractional"):
+        rejected = {k: n for k, n in (data.get("cell_formats") or {}).items() if n and k not in numeric.ACCEPTED}
+        if "fractional" in rejected:
             issues.append("NON_INTEGER_COUNTS")
-        if kinds.get("negative"):
+        if "negative" in rejected:
             issues.append("NEGATIVE_COUNTS")
+        if any(k in _OUT_OF_RANGE for k in rejected):
+            issues.append("COUNT_OUT_OF_RANGE")
+        if any(k not in _OUT_OF_RANGE | {"fractional", "negative"} for k in rejected):
+            issues.append("UNSUPPORTED_CELL_KINDS")
+        if any(k.startswith("string_") and k not in _OUT_OF_RANGE for k in rejected):
+            issues.append("UNSUPPORTED_STRING_FORMATS")
+        expected = headers.get("expected_row_length")
+        if rows and expected is not None:
+            if data.get("max_data_length", 0) > expected:
+                issues.append("UNEXPECTED_CELL_POSITIONS")
+            if (data.get("min_data_length") or 0) < expected:
+                issues.append("MISSING_CELL_POSITIONS")
         if data.get("unrecognized_node_keys"):
             observations.append("ROW_NODES_HAVE_UNRECOGNIZED_KEYS")
         finish = profiles.get("dataFinish") or {}
         if finish.get("rows_count_present") and finish.get("rows_count") != rows:
             issues.append("ROW_COUNT_MISMATCH")
-        if "dataFinish" in profiles and not finish.get("rows_count_present"):
-            observations.append("DATA_FINISH_WITHOUT_ROW_COUNT")
+    finish = profiles.get("dataFinish") or {}
     total = profiles.get("totalRows") or {}
-    finish_rows = (profiles.get("dataFinish") or {}).get("rows_count")
+    if ("dataFinish" in profiles and not finish.get("rows_count_present")) or \
+            ("totalRows" in profiles and not total.get("rows_count_present")):
+        issues.append("ROW_COUNT_NOT_REPORTED")
     if total.get("limit_reached") is True:
         issues.append("RESPONSE_TRUNCATED_LIMIT_REACHED")
-    if total.get("rows_count_present") and finish_rows is not None and total.get("rows_count") != finish_rows:
+    elif "totalRows" in profiles and total.get("limit_reached") is None:
+        observations.append("LIMIT_REACHED_NOT_REPORTED")
+    if total.get("rows_count_present") and finish.get("rows_count_present") and \
+            total.get("rows_count") != finish.get("rows_count"):
         issues.append("RESPONSE_TRUNCATED_ROW_COUNT")
     grand = profiles.get("grand") or {}
     if grand and (grand.get("grand_nodes") != 1 or not grand.get("has_data_array")):
@@ -307,6 +354,9 @@ def conformance(profiles: Mapping[str, Mapping[str, Any]] | None,
         "status": SCHEMA_UNSUPPORTED if issues else SCHEMA_SUPPORTED,
         "issues": issues,
         "observations": observations,
+        "rejected_cell_formats": rejected,
+        "truncation_check": "ROW_COUNTS_COMPARED" if total.get("rows_count_present")
+        and finish.get("rows_count_present") else "UNAVAILABLE",
         "row_totals_source_reported": bool(headers.get("root_grand_total_index")),
         "column_totals_source_reported": grand.get("grand_nodes") == 1 and bool(grand.get("has_data_array")),
         "contract": CONTRACT_SOURCE,

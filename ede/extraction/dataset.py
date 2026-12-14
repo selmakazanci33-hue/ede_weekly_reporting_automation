@@ -84,6 +84,8 @@ def build_snapshot(parsed: ParsedAggregate, authorization: Authorization, *, pla
         "zero_cells": parsed.zero_cells,
         "rows_count_reported": parsed.rows_count_reported,
         "totals_availability": totals_availability(parsed),
+        "calculated_totals_note": "CALCULATED_CELL_SUM totals add issuer cells and are not verified distinct "
+                                  "enrollment totals",
         "parser_observations": list(parsed.observations),
         **dict(lineage or {}),
     }
