@@ -105,5 +105,70 @@ def breakdown_response() -> dict[str, Any]:
     }
 
 
+def details_payload_with_business_filters() -> dict[str, Any]:
+    """EDE Details request shape with the filter kinds seen live (values invented/generic)."""
+    payload = details_payload()
+    payload["metadata"] = payload["metadata"][:2] + [
+        {"jaql": {"table": "synthetic_enrollment", "column": "benefit_effective_date",
+                  "dim": "[synthetic_enrollment.benefit_effective_date (Calendar)]", "datatype": "datetime",
+                  "level": "years", "title": "Benefit Effective Date",
+                  "filter": {"explicit": True, "multiSelection": True, "members": ["2025-01-01T00:00:00"]}},
+         "panel": "scope"},
+        {"jaql": {"table": "synthetic_enrollment", "column": "enrollment_status",
+                  "dim": "[synthetic_enrollment.enrollment_status]", "datatype": "text", "title": "Enrollment Status",
+                  "filter": {"explicit": True, "multiSelection": True, "members": ["Enrolled", "Pending"]}},
+         "panel": "scope"},
+        {"jaql": {"table": "synthetic_enrollment", "column": "insurance_type",
+                  "dim": "[synthetic_enrollment.insurance_type]", "datatype": "text", "title": "Insurance Type",
+                  "filter": {"explicit": True, "multiSelection": True, "members": ["Dental", "Health"]}},
+         "panel": "scope"},
+        {"jaql": {"table": "synthetic_partner", "column": "permission_status",
+                  "dim": "[synthetic_partner.permission_status]", "datatype": "text",
+                  "title": "Partner Permission Status",
+                  "filter": {"explicit": True, "multiSelection": True, "members": ["ACTIVE", "INACTIVE"],
+                             "filter": {"turnedOff": True, "members": ["ACTIVE", "INACTIVE"]}}},
+         "panel": "scope"},
+    ]
+    return payload
+
+
+def dashboard_definition(breakdown_type: str = "pivot2") -> dict[str, Any]:
+    """Dashboard-definition response shape (``/api/v1/dashboards/<id>``) with widget panels."""
+    return {
+        "oid": DASHBOARD_ID,
+        "title": "Synthetic EDE Dashboard",
+        "filters": [
+            {"jaql": {"table": "synthetic_partner", "column": "permission_status",
+                      "dim": "[synthetic_partner.permission_status]", "datatype": "text",
+                      "title": "Partner Permission Status",
+                      "filter": {"explicit": True, "multiSelection": True, "members": ["ACTIVE"]}}},
+        ],
+        "widgets": [
+            {"oid": BREAKDOWN_ID, "title": "Breakdown of Enrollments by EDE and Issuer", "type": breakdown_type,
+             "subtype": "pivot", "datasource": {"title": "MAIN", "fullname": "localhost/MAIN"},
+             "metadata": {"panels": [
+                 {"name": "rows", "items": [{"jaql": {"dim": "[synthetic_partner.partner_name]",
+                                                     "title": "EDE Partner", "datatype": "text"}},
+                                            {"jaql": {"dim": "[synthetic_issuer.issuer_name]",
+                                                     "title": "Issuer", "datatype": "text"}}]},
+                 {"name": "values", "items": [{"jaql": {"type": "measure", "formula": "COUNT([k1])",
+                                                       "title": "Enrollments",
+                                                       "context": {"[k1]": {"dim": "[synthetic_enrollment.row_key]"}}}}]},
+                 {"name": "filters", "items": [{"jaql": {"dim": "[synthetic_enrollment.plan_year]",
+                                                        "title": "Plan Year", "datatype": "numeric",
+                                                        "filter": {"explicit": True, "members": [2099]}}}]},
+             ]}},
+            {"oid": DETAILS_ID, "title": "EDE Details", "type": "tablewidget",
+             "metadata": {"panels": [
+                 {"name": "columns", "items": [{"jaql": {"dim": "[synthetic_enrollment.enrollment_id]",
+                                                        "column": "enrollment_id", "title": "Enrollment ID"}}]},
+                 {"name": "filters", "items": [{"jaql": {"dim": "[synthetic_household.household_id]",
+                                                        "column": "household_id", "title": "Household",
+                                                        "filter": {"explicit": True, "members": [900001, 900002]}}}]},
+             ]}},
+        ],
+    }
+
+
 def dumps(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))

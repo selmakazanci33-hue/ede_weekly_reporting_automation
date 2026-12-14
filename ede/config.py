@@ -81,6 +81,25 @@ class ScrollSettings:
     step_pixels: int = 700
     quiet_ms: int = 2_500
     max_wait_per_step_ms: int = 20_000
+    min_wait_per_step_ms: int = 3_000
+    initial_observation_ms: int = 10_000
+    final_observation_ms: int = 5_000
+    interactive_timeout_seconds: int = 600
+    widget_scroll_enabled: bool = True
+    horizontal_max_steps: int = 20
+    horizontal_step_pixels: int = 400
+    horizontal_min_wait_ms: int = 2_000
+    nested_vertical_max_steps: int = 10
+    max_widget_containers: int = 4
+    widget_scroll_max_seconds: int = 240
+
+
+@dataclass(frozen=True)
+class BusinessRules:
+    """Reviewer expectations used only to flag filter discrepancies; never applied to the dashboard."""
+
+    expected_plan_year: str | None = None
+    expected_permission_status: str = "ACTIVE"
 
 
 @dataclass(frozen=True)
@@ -96,6 +115,7 @@ class Settings:
     retry: RetrySettings
     login_selectors: LoginSelectors
     scroll: ScrollSettings
+    business_rules: BusinessRules
     sso_wait_seconds: int
     failure_screenshots: bool
     log_format: str
@@ -272,6 +292,21 @@ def load_settings(
             step_pixels=env.int("EDE_SCROLL_STEP_PIXELS", 700),
             quiet_ms=env.int("EDE_SCROLL_QUIET_MS", 2_500),
             max_wait_per_step_ms=env.int("EDE_SCROLL_MAX_WAIT_MS", 20_000),
+            min_wait_per_step_ms=env.int("EDE_SCROLL_MIN_WAIT_MS", 3_000),
+            initial_observation_ms=env.int("EDE_INITIAL_OBSERVATION_MS", 10_000),
+            final_observation_ms=env.int("EDE_FINAL_OBSERVATION_MS", 5_000),
+            interactive_timeout_seconds=env.int("EDE_INTERACTIVE_TIMEOUT_SECONDS", 600),
+            widget_scroll_enabled=env.bool("EDE_WIDGET_SCROLL_ENABLED", True),
+            horizontal_max_steps=env.int("EDE_HSCROLL_MAX_STEPS", 20),
+            horizontal_step_pixels=env.int("EDE_HSCROLL_STEP_PIXELS", 400),
+            horizontal_min_wait_ms=env.int("EDE_HSCROLL_MIN_WAIT_MS", 2_000),
+            nested_vertical_max_steps=env.int("EDE_WIDGET_VSCROLL_MAX_STEPS", 10),
+            max_widget_containers=env.int("EDE_WIDGET_MAX_SCROLL_CONTAINERS", 4),
+            widget_scroll_max_seconds=env.int("EDE_WIDGET_SCROLL_MAX_SECONDS", 240),
+        ),
+        business_rules=BusinessRules(
+            expected_plan_year=env.str("EDE_EXPECTED_PLAN_YEAR"),
+            expected_permission_status=env.str("EDE_EXPECTED_PERMISSION_STATUS", "ACTIVE"),
         ),
         sso_wait_seconds=env.int("SISENSE_SSO_WAIT_SECONDS", 300),
         failure_screenshots=env.bool("EDE_FAILURE_SCREENSHOTS", False),

@@ -66,7 +66,20 @@ def _widget_html(section: Mapping[str, Any]) -> str:
             parts.append(f"<h4>{label.title()}</h4>{_field_rows(body.get(label, []))}")
     if "response_structure" in section:
         parts.append("<h3>Response structure (no values)</h3>" + _pre(section["response_structure"]))
+    definition = section.get("dashboard_definition")
+    if definition:
+        parts.append(f"<h3>Dashboard definition metadata (type {_esc(definition.get('type'))}, subtype "
+                     f"{_esc(definition.get('subtype'))})</h3><p>{_esc(definition.get('note'))}</p>")
+        for panel in definition.get("panels", []):
+            parts.append(f"<h4>Panel: {_esc(panel.get('name'))}</h4>{_field_rows(panel.get('items', []))}")
     return "\n".join(parts)
+
+
+def _flags_html(review: Mapping[str, Any]) -> str:
+    flags = review.get("flags") or []
+    items = "".join(f"<li><b>{_esc(f['code'])}</b> [{_esc(f['source'])}] {_esc(f.get('dim'))}: {_esc(f['detail'])}</li>"
+                    for f in flags) or "<li>none</li>"
+    return f"<p>Status: <b>{_esc(review.get('status'))}</b></p><ul>{items}</ul>"
 
 
 def render_html(report: Mapping[str, Any]) -> str:
@@ -93,7 +106,10 @@ th{{background:#f3f5f7}} pre{{margin:0;font-size:12px;white-space:pre-wrap}}
 <p>Generated (UTC): {_esc(report.get('generated_at_utc'))} &middot; Dashboard: {_esc(report.get('dashboard'))}</p>
 <p>Source of truth: {_esc(report.get('source_of_truth'))}</p>
 <h2>Blockers</h2><ul>{blockers}</ul>
-<h2>Traffic</h2>{_pre(report.get('traffic'))}
+<h2>Traffic and network diagnostics (sanitized)</h2>{_pre(report.get('traffic'))}
+<h2>Business filter review</h2>{_flags_html(report.get('business_filter_review', {}))}
+{_pre(report.get('business_filter_review'))}
+<h2>Dashboard filters (definition)</h2>{_pre(report.get('dashboard_filters'))}
 <h2>Scrolling</h2>{_pre(report.get('scroll'))}
 {_widget_html(report.get('breakdown_widget', {}))}
 {_widget_html(report.get('ede_details_widget', {}))}
@@ -124,10 +140,82 @@ def _field_line(item: Mapping[str, Any]) -> str:
     return line
 
 
+def _network_lines(traffic: Mapping[str, Any]) -> list[str]:
+    network = traffic.get("network") or {}
+    lines = [f"JAQL attribution: {traffic.get('jaql_attribution')}"]
+    if traffic.get("unattributed_payload_top_level_keys"):
+        lines.append(f"Unattributed JAQL payload keys: {traffic['unattributed_payload_top_level_keys']}")
+    if not network:
+        return lines
+    lines.append(f"JAQL started/finished: {network.get('jaql_requests_started')}/"
+                 f"{network.get('jaql_requests_finished_retained')}  first/last JAQL ms after listener: "
+                 f"{network.get('first_jaql_ms_after_listener')}/{network.get('last_jaql_ms_after_listener')}  "
+                 f"events ignored after stop: {network.get('events_ignored_after_stop')}")
+    lines.append("Same-host request patterns (method pattern: requests, statuses, allow-listed):")
+    for entry in network.get("same_host_request_patterns", [])[:25]:
+        lines.append(f"  {entry['method']} {entry['pattern']}: {entry['requests']} {entry['statuses']}"
+                     f"{' JAQL-ALLOWLISTED' if entry['jaql_allowlisted'] else ''}"
+                     f"{' EXCLUDED-BY-ALLOWLIST' if entry['excluded_by_allowlist'] else ''}")
+    for ws in network.get("websockets", []):
+        lines.append(f"  WebSocket {ws['path']}: sent={ws['frames_sent']} received={ws['frames_received']} "
+                     f"sent-frames-mentioning-targets={ws['sent_frames_mentioning_targets']}")
+    return lines
+
+
+def _definition_lines(definition: Mapping[str, Any] | None) -> list[str]:
+    if not definition:
+        return []
+    lines = [f"  Dashboard definition: type={definition.get('type')} subtype={definition.get('subtype')} "
+             f"datasource={definition.get('datasource')}"]
+    for panel in definition.get("panels", []):
+        lines.append(f"    Panel {panel.get('name')} ({len(panel.get('items', []))}):")
+        lines.extend("  " + _field_line({**item, "panel": panel.get("name")}) for item in panel.get("items", []))
+    return lines
+
+
+def _container_line(item: Mapping[str, Any]) -> str:
+    axes = "+".join(axis for axis in ("x", "y") if item.get(axis)) or "-"
+    classes = ".".join(item.get("classes") or [])
+    return (f"    {item.get('key')} <{item.get('tag')}{'.' + classes if classes else ''}> axes={axes} "
+            f"visible={item.get('client_width')}x{item.get('client_height')} "
+            f"content={item.get('scroll_width')}x{item.get('scroll_height')} "
+            f"at left={item.get('scroll_left')} top={item.get('scroll_top')}")
+
+
+def _widget_scroll_lines(widget_scroll: Mapping[str, Any] | None) -> list[str]:
+    if not widget_scroll:
+        return []
+    rejected = widget_scroll.get("candidates_rejected_as_excluded") or 0
+    rejected_note = f"; {rejected} candidate element(s) rejected because they contain EDE Details" if rejected else ""
+    if not widget_scroll.get("widget_found"):
+        return [f"Breakdown widget scrolling: not performed ({widget_scroll.get('reason')}{rejected_note})"]
+    lines = [f"Breakdown widget scrolling (located by {widget_scroll.get('widget_located_by')}{rejected_note}): "
+             f"horizontal effect {widget_scroll.get('horizontal_scroll_effect')}, nested vertical effect "
+             f"{widget_scroll.get('nested_vertical_scroll_effect')}, requests during widget scroll "
+             f"{widget_scroll.get('requests_during_widget_scroll')}"]
+    lines.append("  Scroll containers inside the widget:")
+    lines.extend(_container_line(item) for item in widget_scroll.get("widget_scroll_containers", [])[:10])
+    for sweep in widget_scroll.get("sweeps", []):
+        lines.append(f"  {sweep['axis'].title()} sweep {sweep['container']}: {sweep['stop_reason']} after "
+                     f"{sweep['steps']} step(s) ({sweep['steps_moved']} moved, mode {sweep['mode']}), position "
+                     f"{sweep['final_position']}/{sweep['max_position']}, {sweep['seconds']} sec -> "
+                     f"{sweep['effect']} {sweep['requests_during_sweep']}")
+    lines.append(f"  Largest page-level scroll containers ({len(widget_scroll.get('page_scroll_containers', []))}):")
+    lines.extend(_container_line(item) for item in widget_scroll.get("page_scroll_containers", [])[:5])
+    return lines
+
+
 def summary_lines(report: Mapping[str, Any]) -> list[str]:
     lines = [f"Discovery status: {report.get('status')}",
              f"Dashboard: {report.get('dashboard', {}).get('id')} ({report.get('dashboard', {}).get('title')})",
              f"JAQL requests observed: {report.get('traffic', {}).get('jaql_requests_observed')}"]
+    lines.extend(_network_lines(report.get("traffic", {})))
+    scroll = report.get("scroll") or {}
+    if scroll:
+        lines.append(f"Scrolling: {scroll.get('stop_reason')} after {scroll.get('steps')} step(s) in "
+                     f"{scroll.get('elapsed_seconds')} sec (mode {scroll.get('scroll_mode')}); timeline "
+                     f"{scroll.get('observation_timeline')}")
+        lines.extend(_widget_scroll_lines(scroll.get("widget_scroll")))
     for key in ("breakdown_widget", "ede_details_widget"):
         section = report.get(key, {})
         lines.append("")
@@ -148,6 +236,15 @@ def summary_lines(report: Mapping[str, Any]) -> list[str]:
                          f"possibly_truncated={shape['possibly_truncated']}")
         if section.get("response_policy") == "NOT_READ":
             lines.append("  Response: NOT READ (consumer-level widget)")
+        lines.extend(_definition_lines(section.get("dashboard_definition")))
+    review = report.get("business_filter_review") or {}
+    if review:
+        lines.append("")
+        lines.append(f"Business filter review: {review.get('status')}")
+        for flag in review.get("flags", []):
+            lines.append(f"  - {flag['code']} [{flag['source']}] {flag.get('dim')}: {flag['detail']}")
+        for diff in review.get("breakdown_vs_ede_details", []):
+            lines.append(f"  - {diff['code']}: {diff['dim']} {diff.get('fields') or diff.get('present_in')}")
     blockers = report.get("blockers", [])
     lines.append("")
     lines.append("Blockers: none" if not blockers else "Blockers:")

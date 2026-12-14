@@ -9,7 +9,7 @@ import logging
 from typing import Callable
 
 from ede.config import Settings
-from ede.discovery.scroll import wait_for_quiet
+from ede.discovery.scroll import page_pump, wait_for_quiet
 from ede.sisense.endpoints import parse_jaql_endpoint
 from ede.sisense.models import RequestMetadataUnavailable
 from ede.sisense.request_metadata import csrf_header_matches_context_cookie, headers_from_requests
@@ -26,7 +26,8 @@ def run_check_connection(settings: Settings, password_prompt: Callable[[], str] 
         session = SisenseAuthenticator(playwright, settings, password_prompt or prompt_password).open_session()
         try:
             observer = session.observer
-            wait_for_quiet(observer, settings.scroll.quiet_ms, settings.timeouts.default)
+            wait_for_quiet(observer, settings.scroll.quiet_ms, settings.timeouts.default, page_pump(session.page),
+                           min_wait_ms=settings.scroll.initial_observation_ms)
             observer.stop()
             requests = observer.jaql_requests()
             endpoints = sorted({e.path for e in (parse_jaql_endpoint(r.url, settings.host) for r in requests) if e})

@@ -3,6 +3,7 @@
 import ast
 import io
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -29,7 +30,17 @@ READ_ONLY_MODULES = sorted((PACKAGE / "discovery").glob("*.py")) + [
     PACKAGE / "sisense" / "observer.py",
     PACKAGE / "sisense" / "request_metadata.py",
 ]
+FAST_OBSERVATION_ENV = {
+    "EDE_SCROLL_QUIET_MS": "1", "EDE_SCROLL_MAX_WAIT_MS": "1", "SLOW_TIMEOUT": "1", "VERY_SLOW_TIMEOUT": "1",
+    "EDE_SCROLL_MIN_WAIT_MS": "1", "EDE_INITIAL_OBSERVATION_MS": "1", "EDE_FINAL_OBSERVATION_MS": "1",
+}
 FORBIDDEN_CALLS = {"post", "fetch", "put", "delete", "patch", "route", "set_extra_http_headers", "add_cookies"}
+
+
+def _is_context(node: ast.AST) -> bool:
+    """``context.request`` / ``session.context.request`` / ``playwright.request`` (APIRequestContext access)."""
+    name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+    return "context" in name.lower() or name in {"playwright", "p"}
 
 
 class StaticReadOnlyTests(unittest.TestCase):
@@ -43,7 +54,7 @@ class StaticReadOnlyTests(unittest.TestCase):
                         self.assertNotIn("SisenseJaqlClient", [alias.name for alias in node.names])
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                         self.assertNotIn(node.func.attr, FORBIDDEN_CALLS, f"{path.name}:{node.lineno}")
-                    if isinstance(node, ast.Attribute) and node.attr == "request":
+                    if isinstance(node, ast.Attribute) and node.attr == "request" and _is_context(node.value):
                         self.fail(f"{path.name}:{node.lineno} touches an APIRequestContext")
 
 
@@ -80,6 +91,9 @@ class FakePage(FakeEmitter):
     def evaluate(self, _script):
         return 0
 
+    def wait_for_timeout(self, ms):
+        time.sleep(ms / 1000)
+
 
 class FakeSession:
     def __init__(self, observer, context, page):
@@ -96,8 +110,7 @@ class FakeSession:
 class RunDiscoveryReadOnlyTests(unittest.TestCase):
     def test_full_discovery_flow_issues_no_requests(self):
         root = Path(tempfile.mkdtemp())
-        settings = load_settings(environ={"EDE_DASHBOARD_URL": DASHBOARD_URL, "EDE_SCROLL_QUIET_MS": "1",
-                                          "EDE_SCROLL_MAX_WAIT_MS": "1", "SLOW_TIMEOUT": "1"},
+        settings = load_settings(environ={"EDE_DASHBOARD_URL": DASHBOARD_URL, **FAST_OBSERVATION_ENV},
                                  project_root=root)
         context, page = FakeContext(), FakePage()
         observer = QueryTrafficObserver(HOST, DASHBOARD_ID)

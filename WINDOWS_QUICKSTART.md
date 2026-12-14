@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 81 tests ... OK`. The tests block network access and use synthetic data only.
+Expected: `Ran 121 tests ... OK (skipped=1)`. The tests block network access and use synthetic data only. `skipped=1` is expected. It is the group of 4 tests that run the scroll scripts in a local headless browser, reported by unittest as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -55,6 +55,29 @@ Optional values:
 - `SISENSE_SSO_WAIT_SECONDS=600`: allows more time to complete MFA.
 
 Keep `SISENSE_HEADLESS=false`, because SSO/MFA needs a visible browser. Never put a password, token, or cookie in `.env`.
+
+### Upgrading an existing `.env` (Phase 2A)
+
+An existing `.env` from Phase 1–2 keeps working unchanged. Phase 2A added 13 optional variables, and no variable was renamed or removed. Every new one has a built-in default, so nothing has to be added. To see or tune the values, append this block to the end of your existing `.env`:
+
+```
+# --- Phase 2A (all optional; values shown are the defaults) ---
+EDE_INITIAL_OBSERVATION_MS=10000
+EDE_SCROLL_MIN_WAIT_MS=3000
+EDE_FINAL_OBSERVATION_MS=5000
+EDE_INTERACTIVE_TIMEOUT_SECONDS=600
+EDE_WIDGET_SCROLL_ENABLED=true
+EDE_HSCROLL_MAX_STEPS=20
+EDE_HSCROLL_STEP_PIXELS=400
+EDE_HSCROLL_MIN_WAIT_MS=2000
+EDE_WIDGET_VSCROLL_MAX_STEPS=10
+EDE_WIDGET_MAX_SCROLL_CONTAINERS=4
+EDE_WIDGET_SCROLL_MAX_SECONDS=240
+EDE_EXPECTED_PLAN_YEAR=
+EDE_EXPECTED_PERMISSION_STATUS=ACTIVE
+```
+
+Recommended: set `EDE_EXPECTED_PLAN_YEAR` to the plan year the report should cover (for example `2026`). The business filter review then flags a different year. Blank means years are reported without comparing. Existing values such as `EDE_SCROLL_QUIET_MS=2500` keep their meaning, and are now actually enforced.
 
 ## 4. Authenticate and check the connection
 
@@ -80,27 +103,61 @@ Connection check
 
 ## 5. Run discovery
 
+First update to the Phase 2A code from the approved repository (`git pull`). Dependencies are unchanged, so no reinstall is needed.
+
 ```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 121 tests ... OK (skipped=1)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
-The tool loads the dashboard and scrolls in steps until both target widgets have issued their queries. It then writes the reports and closes the browser. Leave the browser alone while it runs, and **do not change dashboard filters**.
+The tool waits through each phase in a bounded way:
+1. It observes the dashboard for at least 10 seconds (`EDE_INITIAL_OBSERVATION_MS`).
+2. It reads the dashboard definition and scrolls each target widget into view if it can find it.
+3. It scrolls the dashboard's scroll container step by step, dwelling at least 3 seconds per step (`EDE_SCROLL_MIN_WAIT_MS`).
+4. It sweeps inside the Breakdown pivot widget. It scrolls each nested horizontal container left to right in steps (`EDE_HSCROLL_STEP_PIXELS`, at most 80% of the visible width), then each nested vertical container top to bottom, dwelling at least 2 seconds per step (`EDE_HSCROLL_MIN_WAIT_MS`). The left and right ends and the top and bottom ends are detected separately. The whole sweep is bounded by `EDE_WIDGET_SCROLL_MAX_SECONDS` (240).
+5. It does a final 5-second observation (`EDE_FINAL_OBSERVATION_MS`), then writes the reports and closes the browser.
+
+Network recording stays active through all of these steps. A run normally takes 1–3 minutes; a run that finishes in about one second indicates a problem. Leave the browser alone while it runs, and **do not change dashboard filters**.
+
+If the Breakdown widget is still not observed, run the interactive mode:
+
+```powershell
+.\.venv\Scripts\python.exe -m ede discover --interactive --max-scroll-steps 25
+```
+
+When the prompt appears, scroll the dashboard in the browser until the Breakdown table shows data, then press Enter in PowerShell. Network events keep being recorded while the prompt waits, up to `EDE_INTERACTIVE_TIMEOUT_SECONDS` (default 600).
+
+Optional: set `EDE_EXPECTED_PLAN_YEAR=<year>` in `.env` to have the report flag filters whose plan year differs. This only adds review flags; filters are never changed.
 
 Options:
 
 | Option | Use |
 |---|---|
-| `--interactive` | Pauses after automatic scrolling so you can scroll manually; press Enter in PowerShell to finish |
+| `--interactive` | After automatic scrolling, keeps observing while you scroll manually; press Enter in PowerShell to finish (bounded by `EDE_INTERACTIVE_TIMEOUT_SECONDS`) |
 | `--max-scroll-steps 25` | The dashboard is long and a target widget was not reached |
 | `--save-aggregate-response` | Also saves the aggregate Breakdown counts to `runtime\private\` (internal data; do not share) |
 
 Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (not yet implemented).
 
+## Final command sequence (Phase 2A)
+
+```powershell
+cd <path-to>\ede_weekly_reporting_automation
+git pull                                                            # organization-approved repository only
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 121 tests ... OK (skipped=1)
+.\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
+.\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
+# Only if needed:
+.\.venv\Scripts\python.exe -m ede discover --interactive --max-scroll-steps 25
+```
+
+Send back the console summary, or `reports\discovery\ede_widget_discovery.html`. Never send anything from `runtime\`.
+
 ## 6. Expected outputs
 
 | Path | Contents | Share for review? |
 |---|---|---|
-| Console summary | Status, widget ids, endpoint, datasource, dimensions, measures, filters, response structure, blockers | **Yes** |
+| Console summary | Status, widget ids, endpoint, datasource, dimensions, measures, filters, response structure, network diagnostics, JAQL attribution, dashboard-definition metadata, business filter review, blockers | **Yes** |
 | `reports\discovery\ede_widget_discovery.html` | Same content as the console summary, formatted for reading | **Yes** |
 | `reports\discovery\ede_widget_discovery.json` | Same content, machine-readable | **Yes** |
 | `runtime\verified\breakdown_widget.json` | The observed Breakdown request, marked `OBSERVED_PENDING_USER_REVIEW` | No (keep local) |
@@ -113,6 +170,8 @@ Report status values:
 - `DISCOVERY_COMPLETE_PENDING_REVIEW`: both widgets were found, and the Breakdown definition and response structure were captured.
 - `DISCOVERY_PARTIAL`: the Breakdown was captured, but EDE Details was not observed.
 - `DISCOVERY_BLOCKED`: a required item is missing. The report names the exact blocker, and nothing is saved under `runtime\verified\`.
+
+The network diagnostics show URL patterns (ids and tokens replaced, query strings dropped), methods, statuses, counts, and websocket frame counts. They never include headers, cookies, request or response bodies, or frame contents.
 
 What the reports never contain: response values from EDE Details, identifier filter values (household, application, enrollment, member and similar, shown only as counts), cookies, tokens, or header values.
 
@@ -137,12 +196,37 @@ What the reports never contain: response values from EDE Details, identifier fil
 | Saved session expired | The tool discards it and asks you to sign in again. To force a fresh sign-in: `Remove-Item -Recurse -Force runtime\auth` |
 | `check-connection` shows `CSRF header matches session cookie: False` | Discovery can still run. Note it in the review; it matters later for extraction. |
 
+### Observation checks (Phase 2A)
+
+The console line `Breakdown widget scrolling ... horizontal effect X` answers whether scrolling right inside the pivot loads new data:
+
+| Horizontal effect | Meaning |
+|---|---|
+| `TRIGGERED_JAQL` | Scrolling right issued additional JAQL requests (the pivot loads columns on demand). The report lists every Breakdown definition seen; send it for review. |
+| `TRIGGERED_OTHER_REQUESTS` / `TRIGGERED_WEBSOCKET_QUERY_FRAMES` | Scrolling right caused non-JAQL traffic; the network diagnostics show the URL patterns or websocket path. Report it; the allow-list is not expanded automatically. |
+| `WEBSOCKET_FRAMES_ONLY` | Only websocket frames were sent, without mentioning the widget (often keep-alives). Treat as no new data unless other evidence appears. |
+| `NO_NEW_REQUESTS` | Scrolling right only rendered data that was already loaded. |
+| `CONTAINER_DID_NOT_MOVE` / `NO_SCROLLABLE_CONTAINER` | The pivot was not horizontally scrollable this way. Use `--interactive` and scroll right manually; the interactive window still records requests. |
+
+| Symptom in the console summary | Meaning / action |
+|---|---|
+| `Breakdown widget scrolling: not performed (TARGET_WIDGET_ELEMENT_NOT_FOUND)` | The widget element was found neither by id nor by its exact title. Use `--interactive`. The page-level scroll containers listed show what was found. |
+| `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
+| `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
+| Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the Phase 2A code is installed (104 tests). |
+| `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
+| `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
+| `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |
+| `JAQL attribution` shows `payload_has_no_widget_field` or `widget_field_not_recognized` | Requests were captured but could not be tied to a widget; report the listed payload keys. |
+| `PERMISSION_STATUS_INCLUDES_NON_ACTIVE` / `PERMISSION_FILTER_TURNED_OFF` / `PLAN_YEAR_MISMATCH` | Business filter review flags. Report them; they do not block discovery and nothing was changed. |
+
 ### Discovery blockers
 
 | Blocker code | Action |
 |---|---|
 | `NO_DASHBOARD_QUERY_TRAFFIC` | The dashboard made no JAQL requests. Confirm that it renders data in the opened window. If the report lists `websocket_paths` or `unrecognized_query_endpoints`, report them; the dashboard may use a different query channel. |
-| `BREAKDOWN_WIDGET_NOT_OBSERVED` | Rerun with `--interactive` or `--max-scroll-steps 25` and scroll to the widget. If the report says the widget is in the dashboard definition but issued no JAQL request, or lists pivot/websocket paths, stop and report. |
+| `BREAKDOWN_WIDGET_NOT_OBSERVED` | Rerun with `--interactive --max-scroll-steps 25` and scroll until the Breakdown shows data. Then send the console summary. Its blocker details list the widget's type from the dashboard definition (for example `pivot2`) and the JAQL attribution counts. Its network diagnostics list any `EXCLUDED-BY-ALLOWLIST` POST patterns and websocket paths with `sent-frames-mentioning-targets`. These show whether the widget uses another query channel. Do not change filters, and do not expand the endpoint allow-list. |
 | `BREAKDOWN_NOT_SUCCESSFUL` | The widget request failed (see `http_statuses`). A 403 means the account lacks access to that datasource. |
 | `MULTIPLE_BREAKDOWN_DEFINITIONS` | Rerun without touching filters. If it persists, the widget may issue separate data and total queries; report both definitions for review. |
 | `DUPLICATE_TARGET_TITLE` | Two widgets share the target title. Report the widget ids listed. |

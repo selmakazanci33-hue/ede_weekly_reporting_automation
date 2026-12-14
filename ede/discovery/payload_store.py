@@ -40,8 +40,10 @@ def build_payload_record(*, raw_body: str, url: str, host: str, title: str,
     if identifier_dims:
         raise SensitiveOutputError(f"Refusing to save a payload grouped by identifier fields: {identifier_dims}")
     assert_no_secret_keys(payload)
+    from ede.discovery.evaluate import widget_reference
+
     dashboard = split_reference(payload.get("dashboard"))
-    widget = split_reference(payload.get("widget"))
+    widget = widget_reference(payload.get("widget"))
     return {
         "status": PENDING_STATUS,
         "discovered_at_utc": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),

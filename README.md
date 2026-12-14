@@ -7,11 +7,30 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 | Phase | Status |
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
-| 2. Discovery command | Built and unit-tested with synthetic traffic. **Must be run on the corporate Windows laptop.** |
+| 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. **Phase 2A fix (below) needs a live rerun.** |
 | 3. Breakdown parser | **Pending.** It is written only after the live discovery output has been reviewed. |
 | 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`). |
 
 Nothing in this repository has been tested against live Sisense yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
+
+## Phase 2A: live discovery fix
+
+The first live run returned `DISCOVERY_BLOCKED` / `BREAKDOWN_WIDGET_NOT_OBSERVED`, with only one JAQL request recorded.
+
+The root cause, confirmed by reading the code: Playwright's sync API delivers browser events only while Python is inside a Playwright call. Discovery waited with `time.sleep` and a blocking `input()`, so network events were held back. The observer was then stopped before they were delivered, and the late events were discarded. The same stale state made every "quiet" wait succeed instantly (six scroll steps in about 235 ms). The OE automation does not have this problem because it waits with `context.wait_for_event`.
+
+Fixes:
+- Every wait in a session (sign-in polling, quiet periods, scroll dwell, interactive window, final drain) now goes through `page.wait_for_timeout`.
+- Bounded observation periods were added: initial observation, a minimum dwell per scroll step, and final observation.
+- Scrolling targets the dashboard's scroll container, and scrolls a target widget element into view when its id is known from the dashboard definition.
+- The interactive Enter prompt runs on a helper thread while the main thread keeps processing events.
+- Scrolling also covers the inside of the Breakdown pivot widget. The tool finds the widget's nested scroll containers on both axes and sweeps them left to right, then top to bottom, in bounded steps. Each axis's end is detected separately. The request counts before and after each sweep show whether horizontal scrolling triggers new JAQL requests or only renders data that was already loaded. Only element geometry and CSS class names are reported, never cell text. The EDE Details widget is excluded explicitly: any candidate element that contains it (by id or title) is rejected, so its table is never swept.
+- Attribution also accepts a bare widget id and the dashboard-definition title.
+- Reports now include sanitized network diagnostics, JAQL attribution reasons, the target widgets' definition metadata, and a business filter review.
+
+The extraction endpoint allow-list is unchanged. Discovery still sends no request of its own, and it never clicks, types, or submits anything (a static test enforces this), so dashboard filters cannot be changed.
+
+Configuration: Phase 2A adds 13 optional variables with defaults (see `.env.example` and the upgrade block in `WINDOWS_QUICKSTART.md`). No variable was renamed or removed, so existing `.env` files remain valid.
 
 ## Security rules built into the code
 
@@ -58,12 +77,12 @@ python -m ede discover
 ```
 
 - `check-connection` opens a headed browser. Complete SSO/MFA in the browser window if prompted (default wait: `SISENSE_SSO_WAIT_SECONDS=300`). It then confirms that the dashboard made a successful JAQL request and that the CSRF header matches the session cookie. It sends no JAQL request of its own.
-- `discover` loads the dashboard, scrolls in controlled steps so below-the-fold widgets load, and records the dashboard's own requests. It writes:
+- `discover` loads the dashboard, observes it, scrolls the page vertically, then sweeps inside the Breakdown pivot (horizontally, then nested vertically), and records the dashboard's own requests throughout. It writes:
   - `reports/discovery/ede_widget_discovery.json` and `.html`: dashboard id, widget ids, endpoint, datasource, dimensions, measures, filters, and the Breakdown response structure (keys, headers, counts, and types only; no values).
   - `runtime/verified/breakdown_widget.json`: the observed Breakdown payload, pending review.
 
 Options:
-- `--interactive` pauses after automatic scrolling so you can scroll manually. Do not change filters during this pause.
+- `--interactive` keeps recording after automatic scrolling while you scroll manually; press Enter to finish (bounded by `EDE_INTERACTIVE_TIMEOUT_SECONDS`). Do not change filters during this window.
 - `--max-scroll-steps N` changes the scroll limit.
 - `--save-aggregate-response` also saves the aggregate Breakdown response to `runtime/private/`. Treat that file as internal data.
 
@@ -90,7 +109,9 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Traffic observer, evaluation, blockers, response shape, reports | Tested with fake Playwright objects | Pending |
 | Scroll control, auth page classification, CLI dispatch | Tested with fakes | Pending |
 | Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
-| Python 3.13 and 3.14 test runs | Tested (81 tests) | Pending (Windows Python) |
+| Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
+| Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 121 run + 1 skipped by default; 125 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

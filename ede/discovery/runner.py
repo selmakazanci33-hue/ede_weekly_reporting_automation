@@ -14,11 +14,25 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ede.config import BREAKDOWN_WIDGET_TITLE, EDE_DETAILS_WIDGET_TITLE, Settings
-from ede.discovery.evaluate import BLOCKED, DiscoveryResult, ObservedQuery, evaluate_discovery, normalize_label, payload_from_text
+from ede.discovery.definitions import definition_index
+from ede.discovery.evaluate import (
+    BLOCKED,
+    DiscoveryResult,
+    ObservedQuery,
+    evaluate_discovery,
+    normalize_label,
+    payload_from_text,
+    widget_reference,
+)
 from ede.discovery.payload_store import build_payload_record, save_aggregate_response, save_breakdown_payload
 from ede.discovery.report import summary_lines, write_reports
-from ede.discovery.scroll import controlled_scroll, wait_for_quiet
-from ede.sisense.fingerprint import split_reference
+from ede.discovery.scroll import (
+    controlled_scroll,
+    explore_widget_scroll,
+    interactive_observe,
+    page_pump,
+    wait_for_quiet,
+)
 from ede.sisense.observer import QueryTrafficObserver
 from ede.sisense.request_metadata import observed_header_names
 
@@ -83,21 +97,93 @@ def definition_bodies(observer: QueryTrafficObserver) -> list[Any]:
     return bodies
 
 
-def targets_observed(observer: QueryTrafficObserver) -> Callable[[], bool]:
-    wanted = {normalize_label(BREAKDOWN_WIDGET_TITLE), normalize_label(EDE_DETAILS_WIDGET_TITLE)}
+TARGET_TITLES = (BREAKDOWN_WIDGET_TITLE, EDE_DETAILS_WIDGET_TITLE)
+INTERACTIVE_PROMPT = ("Interactive window: scroll the dashboard in the browser until both target widgets have "
+                      "loaded (do not change filters), then press Enter here. Network events keep being recorded "
+                      "while you scroll... ")
+
+
+def target_widget_ids(definitions: list[Any]) -> dict[str, list[str]]:
+    """Target title -> widget ids found in observed dashboard-definition responses."""
+    index = definition_index(definitions)
+    out: dict[str, list[str]] = {title: [] for title in TARGET_TITLES}
+    for ident, widget in index.widgets.items():
+        for title in TARGET_TITLES:
+            if normalize_label(widget.get("title")) == normalize_label(title):
+                out[title].append(ident)
+    return out
+
+
+def targets_observed(observer: QueryTrafficObserver,
+                     known_ids: Callable[[], dict[str, list[str]]] = lambda: {}) -> Callable[[], bool]:
+    """True once a JAQL request was attributed to each target, by payload title or by definition widget id."""
+    wanted = {normalize_label(title): title for title in TARGET_TITLES}
 
     def check() -> bool:
+        ids = known_ids()
         seen: set[str] = set()
         for request in observer.jaql_requests():
             try:
                 payload = payload_from_text(request.post_data)
             except Exception:
                 continue
-            reference = split_reference(payload.get("widget")) if payload else None
-            if reference:
+            reference = widget_reference(payload.get("widget")) if payload else None
+            if not reference:
+                continue
+            if normalize_label(reference[1]) in wanted:
                 seen.add(normalize_label(reference[1]))
-        return wanted <= seen
+            for title, widget_ids in ids.items():
+                if reference[0] in widget_ids:
+                    seen.add(normalize_label(title))
+        return set(wanted) <= seen
     return check
+
+
+def observe_dashboard(session: Any, settings: Settings, *, interactive: bool,
+                      input_fn: Callable[[str], str] = input) -> dict[str, Any]:
+    """Observation lifecycle: every wait pumps Playwright so the observer keeps receiving events."""
+    observer = session.observer
+    pump = page_pump(session.page)
+    scroll_settings = settings.scroll
+    timeline: dict[str, Any] = {}
+
+    timeline["initial_quiet_reached"] = wait_for_quiet(
+        observer, scroll_settings.quiet_ms, max(settings.timeouts.very_slow, scroll_settings.initial_observation_ms),
+        pump, min_wait_ms=scroll_settings.initial_observation_ms)
+    timeline["jaql_after_initial_observation"] = len(observer.jaql_requests())
+
+    ids: dict[str, list[str]] = {}
+
+    def known_ids() -> dict[str, list[str]]:
+        return ids
+
+    ids.update(target_widget_ids(definition_bodies(observer)))
+    observer.add_watch_terms([wid for wids in ids.values() for wid in wids] + list(TARGET_TITLES))
+    timeline["target_widget_ids_in_definition"] = {title: wids for title, wids in ids.items()}
+
+    scroll = controlled_scroll(session.page, observer, scroll_settings, targets_observed(observer, known_ids),
+                               pump, target_widget_ids=[wid for wids in ids.values() for wid in wids])
+    timeline["jaql_after_scroll"] = len(observer.jaql_requests())
+
+    scroll["widget_scroll"] = explore_widget_scroll(
+        session.page, observer, scroll_settings, ids.get(BREAKDOWN_WIDGET_TITLE, []), BREAKDOWN_WIDGET_TITLE, pump,
+        exclude_widget_ids=ids.get(EDE_DETAILS_WIDGET_TITLE, []), exclude_titles=[EDE_DETAILS_WIDGET_TITLE])
+    timeline["jaql_after_widget_scroll"] = len(observer.jaql_requests())
+
+    if interactive:
+        scroll.update(interactive_observe(pump, observer, scroll_settings.interactive_timeout_seconds,
+                                          INTERACTIVE_PROMPT, input_fn))
+
+    timeline["final_quiet_reached"] = wait_for_quiet(
+        observer, scroll_settings.quiet_ms,
+        max(scroll_settings.max_wait_per_step_ms, scroll_settings.final_observation_ms),
+        pump, min_wait_ms=scroll_settings.final_observation_ms)
+    observer.stop()
+    timeline["jaql_at_stop"] = len(observer.jaql_requests())
+    scroll["observation_timeline"] = timeline
+    if observer.dropped():
+        scroll["requests_not_retained"] = observer.dropped()
+    return scroll
 
 
 def run_discovery(settings: Settings, *, interactive: bool = False, max_scroll_steps: int | None = None,
@@ -115,16 +201,7 @@ def run_discovery(settings: Settings, *, interactive: bool = False, max_scroll_s
         session = authenticator.open_session()
         try:
             observer = session.observer
-            wait_for_quiet(observer, settings.scroll.quiet_ms, settings.timeouts.slow)
-            scroll = controlled_scroll(session.page, observer, settings.scroll, targets_observed(observer))
-            if interactive:
-                input_fn("Interactive window: scroll the dashboard in the browser if a target widget has not loaded "
-                         "(do not change filters), then press Enter here to finish observation... ")
-                wait_for_quiet(observer, settings.scroll.quiet_ms, settings.scroll.max_wait_per_step_ms)
-                scroll["interactive_window_used"] = True
-            observer.stop()
-            if observer.dropped():
-                scroll["requests_not_retained"] = observer.dropped()
+            scroll = observe_dashboard(session, settings, interactive=interactive, input_fn=input_fn)
             result = evaluate_discovery(
                 observed_queries(observer),
                 host=settings.host,
@@ -134,6 +211,8 @@ def run_discovery(settings: Settings, *, interactive: bool = False, max_scroll_s
                 unrecognized_query_paths=observer.unrecognized_query_paths(),
                 websocket_paths=observer.websocket_paths(),
                 scroll=scroll,
+                traffic_diagnostics=observer.diagnostics(),
+                business_rules=settings.business_rules,
             )
         finally:
             session.close()

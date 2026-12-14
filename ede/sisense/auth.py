@@ -62,7 +62,7 @@ class SisenseAuthenticator:
         settings: Settings,
         password_prompt: Callable[[], str] = prompt_password,
         extra_observers: Sequence[Any] = (),
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
     ):
         self._playwright = playwright
         self._settings = settings
@@ -122,6 +122,13 @@ class SisenseAuthenticator:
             observer.attach(context)
         return context
 
+    def _wait(self, page: Page, seconds: float) -> None:
+        """Wait through Playwright so network events keep reaching the observer (never time.sleep in a session)."""
+        if self._sleep is not None:
+            self._sleep(seconds)
+        else:
+            page.wait_for_timeout(max(1, int(seconds * 1000)))
+
     # State detection ---------------------------------------------------------
 
     def _password_visible(self, page: Page) -> bool:
@@ -167,7 +174,7 @@ class SisenseAuthenticator:
                 raise LandingTimeout(
                     f"Neither the EDE dashboard nor a sign-in page was detected within {timeout_ms / 1000:.0f} sec"
                 )
-            self._sleep(POLL_SECONDS)
+            self._wait(page, POLL_SECONDS)
 
     def _open_dashboard(self, page: Page) -> PageState:
         def attempt(n: int) -> PageState:
@@ -176,7 +183,7 @@ class SisenseAuthenticator:
             return self._wait_for_state(page, timeout)
 
         state = run_with_retry(attempt, policy=self._navigation_retry, description="Dashboard navigation",
-                               sleep=self._sleep)
+                               sleep=lambda seconds: self._wait(page, seconds))
         logger.info("Dashboard navigation landed on: %s", state)
         return state
 
@@ -219,7 +226,7 @@ class SisenseAuthenticator:
                 logger.info("Signed in on the Sisense host; returning to the EDE dashboard")
                 page.goto(self._settings.dashboard_url, wait_until="domcontentloaded",
                           timeout=self._settings.timeouts.slow)
-            self._sleep(POLL_SECONDS)
+            self._wait(page, POLL_SECONDS)
         raise AuthenticationError(f"Sign-in was not completed within {wait} sec")
 
     def _login(self, page: Page) -> None:
@@ -273,7 +280,7 @@ class SisenseAuthenticator:
         while time.monotonic() < deadline:
             if self._dashboard_ready(page):
                 return
-            self._sleep(POLL_SECONDS)
+            self._wait(page, POLL_SECONDS)
         raise AuthenticationError("EDE dashboard did not load after login")
 
     # Persistence / artifacts -------------------------------------------------
