@@ -154,7 +154,7 @@ class FrameParsingTests(unittest.TestCase):
 
     def test_csrf_token_never_parsed(self):
         info, argument = parse_frame(HANDSHAKE_SENT[3], "sent")
-        self.assertEqual(info["category"], "csrf")
+        self.assertEqual(info["category"], "security_handshake")
         self.assertIsNone(argument)
         self.assertNotIn(XSRF, json.dumps(info))
 
@@ -175,7 +175,7 @@ class FrameParsingTests(unittest.TestCase):
     def test_event_names_categorised_without_identifiers(self):
         self.assertEqual(parse_frame(HANDSHAKE_SENT[2], "sent")[0]["category"], "event:_registerEvent")
         info = parse_frame('42/pivot2,["status-%s",{"x":1}]' % GUID, "received")[0]
-        self.assertEqual(info["category"], "event:status")
+        self.assertEqual(info["category"], "event:other", "names outside the allowlist are not echoed")
         self.assertEqual(parse_frame(b"\x00\x01binary", "received")[0]["category"], "binary")
         ack = parse_frame('43/pivot2,7[{"ok":true}]', "received")[0]
         self.assertEqual((ack["category"], ack["ack_id"]), ("socketio_ack", 7))
@@ -211,7 +211,7 @@ class ObserverPivot2Tests(unittest.TestCase):
         for forbidden in FORBIDDEN:
             self.assertNotIn(forbidden, text)
         websocket = diagnostics["websockets"][0]
-        self.assertEqual(websocket["categories"]["sent:csrf"], 1)
+        self.assertEqual(websocket["categories"]["sent:security_handshake"], 1)
         self.assertEqual(websocket["categories"]["sent:pivot_query"], 1)
         self.assertEqual(websocket["categories"]["received:pivot_data"], 2)
         self.assertEqual(websocket["namespaces"]["/pivot2"], 14, "every frame except open/ping/pong")

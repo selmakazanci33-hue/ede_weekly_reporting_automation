@@ -9,12 +9,15 @@ from typing import Any, Mapping
 
 from ede.files import write_private_json, write_private_text
 from ede.sanitize import assert_no_secret_keys
+from ede.sisense.websocket_frames import validate_network_diagnostics
 
 JSON_NAME = "ede_widget_discovery.json"
 HTML_NAME = "ede_widget_discovery.html"
 
 
 def write_reports(reports_dir: Path, report: Mapping[str, Any]) -> tuple[Path, Path]:
+    traffic = report.get("traffic")
+    validate_network_diagnostics(traffic.get("network") if isinstance(traffic, Mapping) else None)
     assert_no_secret_keys(report)
     directory = reports_dir / "discovery"
     json_path = write_private_json(directory / JSON_NAME, dict(report))

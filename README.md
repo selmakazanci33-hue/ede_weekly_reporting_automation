@@ -47,6 +47,8 @@ What Phase 2B adds (passive only):
 - The business filter review uses the Breakdown's own pivot query filters when attributed, and lists for each dashboard filter whether the widget definition expects to inherit or ignore it.
 - A structure-only DOM probe of the Breakdown pivot, run only when the widget is located by its verified id. It counts tags, CSS classes, attribute names, and row/column index ranges before and after the horizontal sweep, as evidence for the UI-extraction fallback assessment. It reads no cell text.
 
+Phase 2B.1 hotfix: the first live run failed while writing reports (`SensitiveOutputError ... categories.received:csrf`). The category counter used the Socket.IO event name `csrf` as part of a key; the value was only a message count. Security events are now labelled `security_handshake`, every label comes from a fixed allowlist, and the report writer validates labels and integer counts before the unchanged secret-key guard runs.
+
 Discovery still sends no query of its own, never modifies filters or authentication state, and does not expand the extraction allow-list. No parser exists for pivot2 responses; Phase 3 waits for review of the live structure.
 
 ## Security rules built into the code
@@ -128,8 +130,8 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
 | Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
-| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (152 test methods total) | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 145 run + 2 skipped groups by default; 152 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (164 test methods total, including the Phase 2B.1 end-to-end artifact tests) | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 157 run + 2 skipped groups by default; 164 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.
