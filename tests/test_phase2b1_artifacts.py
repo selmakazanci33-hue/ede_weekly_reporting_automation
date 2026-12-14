@@ -6,7 +6,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 from ede.config import load_settings
@@ -32,6 +32,16 @@ EXTRA_FRAMES = [
 ]
 CONSUMER_BODY = '{"values": [[{"data": 900001}, {"data": "CONSUMER-NAME"}]]}'
 SECRETS = FORBIDDEN + (AUTH_SECRET, "900001", "CONSUMER-NAME", "sessionRefresh", "csrfToken")
+APPROVED_REPORT_FILES = ["reports/discovery/ede_widget_discovery.html", "reports/discovery/ede_widget_discovery.json"]
+
+
+def relative_posix(root: PurePath, path: PurePath) -> str:
+    """Platform-independent relative path (forward slashes on Windows and POSIX alike)."""
+    return path.relative_to(root).as_posix()
+
+
+def written_files(root: Path) -> list[str]:
+    return sorted(relative_posix(root, p) for p in root.rglob("*") if p.is_file())
 
 
 def live_like_session(root):
@@ -105,10 +115,29 @@ class EndToEndArtifactTests(unittest.TestCase):
 
     def test_ede_details_response_never_read_and_only_reports_written(self):
         self.assertEqual(self.details_response.body_reads, 0)
-        written = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
-        self.assertEqual(written, ["reports/discovery/ede_widget_discovery.html",
-                                   "reports/discovery/ede_widget_discovery.json"])
+        self.assertEqual(written_files(self.root), APPROVED_REPORT_FILES)
         self.assertIsNone(self.outcome.payload_path)
+
+
+class CrossPlatformPathTests(unittest.TestCase):
+    def test_windows_and_posix_relative_paths_normalize_identically(self):
+        windows = PureWindowsPath(r"C:\Users\analyst\ede")
+        posix = PurePosixPath("/Users/analyst/ede")
+        for name in ("ede_widget_discovery.html", "ede_widget_discovery.json"):
+            self.assertEqual(relative_posix(windows, windows / "reports" / "discovery" / name),
+                             f"reports/discovery/{name}")
+            self.assertEqual(relative_posix(posix, posix / "reports" / "discovery" / name),
+                             f"reports/discovery/{name}")
+        self.assertEqual(str(PureWindowsPath("reports/discovery/x.json")), r"reports\discovery\x.json",
+                         "str() is platform-dependent, which is why comparisons use as_posix()")
+
+    def test_extra_or_misplaced_file_still_detected(self):
+        root = Path(tempfile.mkdtemp())
+        for relative in APPROVED_REPORT_FILES + ["runtime/private/frames.json"]:
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (root / relative).write_text("{}", encoding="utf-8")
+        self.assertNotEqual(written_files(root), APPROVED_REPORT_FILES)
+        self.assertIn("runtime/private/frames.json", written_files(root))
 
 
 class ArtifactValidatorTests(unittest.TestCase):

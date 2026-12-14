@@ -130,8 +130,8 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Discovery is read-only (static check, plus a full run with fake browser objects that fail on any API request) | Tested | Pending |
 | Phase 2A: event delivery during waits, delayed widget requests, scroll dwell, interactive event processing, attribution, safe diagnostics, business filter review | Tested (125 test methods total) | **Pending live rerun** |
 | Phase 2A: horizontal and nested widget scrolling (fake DOM, plus a real headless Chrome run on a synthetic page with all requests blocked; that browser test is skipped unless `EDE_TEST_BROWSER_CHANNEL` is set) | Tested | **Pending live rerun** |
-| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (164 test methods total, including the Phase 2B.1 end-to-end artifact tests) | **Pending live rerun** |
-| Python 3.13 and 3.14 test runs | Tested: 157 run + 2 skipped groups by default; 164 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Phase 2B: pivot2 WebSocket frame classification, attribution, filter inheritance, DOM structure probe (synthetic frames; probe in local headless Chrome) | Tested (166 test methods total, including the Phase 2B.1 end-to-end artifact tests and cross-platform path tests) | **Pending live rerun** |
+| Python 3.13 and 3.14 test runs | Tested: 159 run + 2 skipped groups by default; 166 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.
