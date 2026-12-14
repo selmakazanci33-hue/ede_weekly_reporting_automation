@@ -8,8 +8,8 @@ This project extracts the weekly **"Breakdown of Enrollments by EDE and Issuer"*
 |---|---|
 | 1. Setup and Sisense integration | Built and unit-tested on the Mac with mocks. **Not yet run against live Sisense.** |
 | 2. Discovery command | Built and run live on the corporate laptop: sign-in, session reuse, endpoint observation and EDE Details identification worked, but the Breakdown widget was not captured. The Phase 2B live run confirmed the Breakdown's own pivot2 query (`CONFIRMED_BY_WIDGET_ID`) but attributed no response; **Phase 2C (below) needs a live rerun.** |
-| 3. Breakdown parser | **Phase 3A built offline** (guarded parser, extraction gate, plan-year snapshots, CSV reconciliation), tested with synthetic data only. The live response schema is profiled by discovery but not yet reviewed, so **extraction stays disabled**. |
-| 4–7. Validation, snapshots, reports, automation | **Pending.** The CLI commands exist but exit with code 3 (`PENDING`), including `extract`. |
+| 3. Breakdown parser and weekly extract | Parser, approval gate, and `python -m ede run` are built. The run reuses sign-in and passive observation, then parses the approved Pivot2 response in memory. Tested with synthetic frames. **Not yet executed against live Sisense.** |
+| 4–7. Validation, snapshots, reports | `run` writes an immutable snapshot per plan year, an internal HTML dashboard, a master workbook, and one HTML and Excel report per issuer. `extract` and the other old commands still exit with code 3. Scheduling is not installed. |
 
 Live discovery has run on the corporate laptop (sign-in, session reuse, dashboard observation, the Breakdown's pivot2 query and its filters). No extraction has run yet. No widget definitions, endpoints, datasources, formulas, or filters are assumed. Discovery records them from the dashboard's own requests.
 
@@ -145,7 +145,7 @@ Matrix integrity:
 
 Totals: the live response has no `grand` message and no root total index, so every total is `CALCULATED_CELL_SUM`, and none comes from the probable second query.
 
-Not done in Phase 3A/3A.1: `python -m ede extract` still exits `PENDING`. Response values are not kept in memory beyond the observer's profiling and are never written. No approval record exists. No live value has been parsed.
+`python -m ede extract` still exits `PENDING`. The weekly path is `python -m ede run`, which keeps the confirmed query's response in memory only long enough to parse it, then discards it. Response values are still never written by discovery. No live value has been parsed on the corporate laptop yet.
 
 **Approval record (after the live schema review).** The operator writes `runtime/verified/pivot2_extraction_approval.json`, a git-ignored file:
 
@@ -185,7 +185,21 @@ Business scope: PY2026 (current year, including the final months of 2026), PY202
 7. Issuer reports have a separate section per plan year.
 8. Each plan year is reconciled independently against its own Sisense manual CSV export.
 
-Open question for the business: the live dashboard query currently filters Benefit Effective Year 2025. Phase 3A proposes a person-driven, session-only filter selection (see the year-selection workflow above). It is not active until the business approves it and 2026/2027 availability is confirmed in the UI. Discovery never changes dashboard filters.
+`python -m ede run` reads `EDE_REPORT_PLAN_YEARS`. For the current delivery set `2027`. Add `2026` only when that year should be extracted in the same run (`2027,2026`). If the open dashboard is already on the requested year, extraction starts. If it is not, the terminal asks the operator to set Benefit Effective Year in the browser for this session only and not to save the shared dashboard. The tool does not change filters itself. Discovery never changes filters either.
+
+Georgia Access Direct is reported as **NOT VERIFIED**. No count is filled in, and it is not calculated by subtracting EDE counts from another enrollment total. A dashboard widget whose title mentions Georgia Access is listed as a candidate only.
+
+The reports keep the Sisense measure and the observed filters. They are not labeled completed-only or active-only. Enrollment Status and Enrollee Status are shown as observed (the live query has used Enrolled and Pending). Partner Permission Status is shown with its nested exclusion or turnedOff flag and stays unresolved until the business confirms it. `business_scope_approved` must be true before extraction runs; that flag records the confirmation and does not change those labels.
+
+## Weekly command
+
+```
+python -m ede run
+```
+
+Order: Sisense login, plan-year selection, live extraction, validation, immutable snapshot, internal HTML dashboard, master Excel workbook, individual issuer HTML and Excel reports. Reports are written under `reports/weekly/` and are git-ignored. Nothing is emailed or uploaded.
+
+Optional control, not a data source: `python -m ede run --reconcile-csv 2027=exports\PY2027.csv`. A mismatch exits 1 after the reports are written. The snapshot file is not rewritten.
 
 ## Roadmap
 
@@ -194,10 +208,7 @@ Open question for the business: the live dashboard query currently filters Benef
 | 2C live rerun | Confirm response attribution and the response structure | Done: `RESPONSE_ATTRIBUTED_COMPLETE` |
 | 3A | Guarded parser, extraction gate, plan-year snapshots, reconciliation (offline, synthetic) | Done; extraction disabled |
 | 3A live rerun | Live `Response schema:` profile reviewed; approval fingerprint recorded | Review of the discovery report |
-| 3B | Wire `extract`: in-memory response capture for the confirmed query only, gate, parser, snapshot | Approved schema, approval record, business scope approval |
-| 4 | Validation: reconcile each plan year against its manual CSV export; plan-year check of the executed query | CSV exports per plan year |
-| 5 | Multi-plan-year snapshots (`EDE_REPORT_PLAN_YEARS`), append-only history per plan year | Business decision on plan-year selection |
-| 6 | Issuer-specific reports with per-plan-year sections | Approved report layout |
+| 3B–6 | `python -m ede run`: in-memory capture, gate, parser, snapshots, HTML, Excel, issuer reports, optional CSV control | Approval record and a live Windows run |
 | 7 | Scheduling | Measured session lifetime on the corporate laptop |
 
 ## Security rules built into the code
@@ -284,7 +295,8 @@ If a required widget is not found, the report status is `DISCOVERY_BLOCKED` with
 | Phase 3A: schema profile and conformance, parser (mapping, chunks, missing vs zero, totals, fail-closed cases), extraction gate, plan-year parsing, per-year snapshots, CSV reconciliation, scope safety | Tested with synthetic SDK-contract responses (235 test methods total) | Live profile: structure supported; string cells rejected (addressed in 3A.1) |
 | Phase 3A.1: numeric string categories, profiler/parser agreement, live-shaped 19 x 16 matrix, short/long rows, row counts, truncation indicators, full report generation without values | Tested (258 test methods total) | **Pending live rerun** |
 | Phase 3A.2: hidden password prompt (empty-entry reprompt, type-ahead discard, paste beginning with a line end, no trimming, Ctrl+C, no visible fallback, single terminal reader, expired-session recovery); simulated keystrokes, not a real Windows clipboard | Tested (286 test methods total) | **Pending manual Windows check** (WINDOWS_QUICKSTART step 4) |
-| Python 3.13 and 3.14 test runs | Tested: 279 run + 2 skipped groups by default; 286 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
+| Weekly `run`: approved in-memory extract, operator plan-year selection, immutable snapshots, internal HTML dashboard, master workbook, per-issuer HTML and Excel, missing cells kept missing, Georgia Access Direct left NOT VERIFIED | Tested with synthetic frames (299 test methods total) | **Pending live Windows run** |
+| Python 3.13 and 3.14 test runs | Tested: 292 run + 2 skipped groups by default; 299 with `EDE_TEST_BROWSER_CHANNEL=chrome` | 81 passed on the corporate laptop before Phase 2A |
 | Real SSO/MFA login, session reuse, Edge launch, actual dashboard traffic | Not testable on the Mac | **Pending** |
 
 Live extraction has not been run. It will not be reported as successful until it has been executed and validated on the corporate laptop.

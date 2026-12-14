@@ -73,6 +73,7 @@ class QueryTrafficObserver:
         self._frames_truncated = 0
         self._pivot_queries: list[dict[str, Any]] = []
         self._pivot_responses: dict[str, dict[str, Any]] = {}
+        self._pivot_messages: dict[str, list[tuple[str, Any]]] = {}
         self._patterns: dict[tuple[str, str], dict[str, Any]] = {}
         self._watch_terms: set[str] = {term for term in watch_terms if term}
         self._in_flight = 0
@@ -303,6 +304,10 @@ class QueryTrafficObserver:
                                                                  profile_message(message_type, argument))
             elif known:
                 chain["profiles_skipped"] += 1
+            if known and info["size"] <= MAX_SHAPE_FRAME_BYTES:
+                bucket = self._pivot_messages.setdefault(guid, [])
+                if len(bucket) < 10_000:
+                    bucket.append((message_type, argument))
 
     def _on_frame_sent(self, stats: dict[str, Any], path: str, payload: Any) -> None:
         if self._stopped:
@@ -436,6 +441,19 @@ class QueryTrafficObserver:
                 "events_ignored_after_stop": self._events_after_stop,
                 "websocket_frames_after_stop": self._frames_after_stop,
             }
+
+    def pivot2_messages(self) -> dict[str, list[tuple[str, Any]]]:
+        """In-memory pivot2 response arguments keyed by masked query id, for approved extraction only.
+
+        Discovery reports never read this. Values stay in process memory and are not written by the observer.
+        """
+        with self._lock:
+            return {guid: list(messages) for guid, messages in self._pivot_messages.items()}
+
+    def discard_pivot_messages(self) -> None:
+        """Drop retained response arguments once extraction has copied the approved query."""
+        with self._lock:
+            self._pivot_messages.clear()
 
     def pivot2_evidence(self) -> dict[str, Any]:
         """Pivot2 queries (client-sent JAQL, in memory only) and response chains keyed by masked query id."""

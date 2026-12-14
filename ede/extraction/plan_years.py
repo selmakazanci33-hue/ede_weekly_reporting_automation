@@ -1,9 +1,8 @@
-"""Plan-year configuration for multi-year reporting (not active yet).
+"""Plan-year configuration for multi-year reporting.
 
-``EDE_REPORT_PLAN_YEARS`` (for example ``2026,2027``) is parsed here but is not
-read by ``load_settings``: it stays inactive until the year-selection workflow
-through the authorized Sisense UI is verified. Each plan year is extracted and
-stored independently; years are never combined.
+``EDE_REPORT_PLAN_YEARS`` (for example ``2027`` or ``2027,2026``) is read by
+``load_settings``. Each plan year is extracted and stored independently after
+the operator selects that year in the Sisense session. Years are never combined.
 
 Terms kept distinct: plan year (the coverage year selected by the Benefit
 Effective Date year filter), benefit effective date (the coverage start date),

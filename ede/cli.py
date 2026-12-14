@@ -22,7 +22,6 @@ PENDING_COMMANDS = {
     "reconcile-csv": "Manual CSV reconciliation",
     "snapshot": "Weekly as-of snapshot",
     "reports": "Report regeneration",
-    "run": "Full pipeline",
 }
 PENDING_REASON = (
     "PENDING: requires the live discovery results to be reviewed first. Run `python -m ede discover` on the "
@@ -45,6 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--max-scroll-steps", type=int, default=None)
     discover.add_argument("--save-aggregate-response", action="store_true",
                           help="Also save the aggregate Breakdown response under runtime/private (internal data)")
+    run = sub.add_parser("run", help="Log in, extract each configured plan year, and write the weekly reports")
+    run.add_argument("--reconcile-csv", action="append", default=[], metavar="YEAR=PATH",
+                     help="Optional manual CSV control for one plan year (not a data source)")
     for name, help_text in PENDING_COMMANDS.items():
         sub.add_parser(name, help=f"{help_text} (pending live discovery review)")
     return parser
@@ -99,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
                                     max_scroll_steps=args.max_scroll_steps,
                                     save_response=args.save_aggregate_response)
             return EXIT_FAILED if outcome.result.status == BLOCKED else EXIT_OK
+        if args.command == "run":
+            from ede.reporting.pipeline import run_weekly
+
+            return run_weekly(settings, reconcile_csvs=args.reconcile_csv)
     except MissingVerifiedInformation as exc:
         print(f"STOP: {exc}")
         return EXIT_CONFIG

@@ -33,7 +33,7 @@ Run the offline unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Expected: `Ran 279 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
+Expected: `Ran 292 tests ... OK (skipped=2)`. The tests block network access and use synthetic data only. `skipped=2` is expected. These are the two groups of tests (7 in total) that run the scroll scripts and the DOM structure probe in a local headless browser; unittest reports each group as a single skip. They run only when `EDE_TEST_BROWSER_CHANNEL` is set; leave it unset on the corporate laptop.
 
 ## 3. Configure
 
@@ -127,7 +127,7 @@ Connection check
 First update to the Phase 3A.1 code from the approved repository (`git pull`). Dependencies and `.env` variables are unchanged, so no reinstall or configuration change is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 279 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # expect: Ran 292 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede discover
 ```
 
@@ -158,14 +158,14 @@ Options:
 | `--max-scroll-steps 25` | The dashboard is long and a target widget was not reached |
 | `--save-aggregate-response` | Also saves the aggregate Breakdown counts to `runtime\private\` (internal data; do not share) |
 
-Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (not yet implemented).
+Exit codes: `0` complete or partial, `1` blocked or error, `2` configuration missing, `3` command pending (`extract`, `reconcile-csv`, `snapshot`, and `reports` only), `130` cancelled with Ctrl+C. The weekly command is `python -m ede run` in the next section.
 
 ## Final command sequence (Phase 3A.1)
 
 ```powershell
 cd <path-to>\ede_weekly_reporting_automation
 git pull                                                            # organization-approved repository only
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 279 tests ... OK (skipped=2)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .      # Ran 292 tests ... OK (skipped=2)
 .\.venv\Scripts\python.exe -m ede check-connection                  # Result: PASS
 .\.venv\Scripts\python.exe -m ede discover                          # 1-3 minutes; do not touch filters
 # Only if needed:
@@ -173,6 +173,73 @@ git pull                                                            # organizati
 ```
 
 Send back the console summary, or `reports\discovery\ede_widget_discovery.html`. Never send anything from `runtime\`. For Phase 3A, the lines to review are `Response schema:`, `Schema profile ...:`, `Extraction:`, `Approval fingerprint:` and `Plan-year filters:`.
+
+## Weekly report
+
+Install once if this checkout does not yet have the Excel library:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### Approval, once per definition
+
+1. Run discovery (section 5) and open `reports\discovery\ede_widget_discovery.html`.
+2. In the Breakdown section, copy the definition fingerprint and the widget id.
+3. Create `runtime\verified\pivot2_extraction_approval.json` (this directory is git-ignored):
+
+```json
+{
+  "widget_id": "<Breakdown widget id from the discovery report>",
+  "datasource": "MAIN",
+  "rows_dimension": "[enrollment_partners.business_name]",
+  "columns_dimension": "[enrollment.insurer_name]",
+  "measure_dimension": "[enrollment.id]",
+  "measure_aggregation": "count",
+  "definition_fingerprint": "<Approval fingerprint from the discovery report>",
+  "business_scope_approved": false
+}
+```
+
+4. Set `business_scope_approved` to `true` only after the business confirms the observed scope. The live query has used Enrollment Status and Enrollee Status values Enrolled and Pending, and Partner Permission Status with a nested exclusion. The reports are not labeled completed-only or active-only even after this flag is set.
+5. In `.env`, set the plan year. For the current delivery:
+
+```
+EDE_REPORT_PLAN_YEARS=2027
+```
+
+Use `EDE_REPORT_PLAN_YEARS=2027,2026` when both years should be extracted in one run. The first year is extracted first. Years are never added together.
+
+### Run
+
+```powershell
+.\.venv\Scripts\python.exe -m ede run
+```
+
+This logs in with the saved session (or prompts for the Sisense password), observes the dashboard, checks the approved query, and writes the reports. It does not send its own query and it does not read EDE Details.
+
+If the dashboard is not already on the requested plan year, the terminal says so. In the browser, set Benefit Effective Year to that year for this session only. Do not save the shared dashboard. When the Breakdown has refreshed, press Enter in the terminal.
+
+Optional CSV control (not the data source). A mismatch still writes the reports and then exits 1:
+
+```powershell
+.\.venv\Scripts\python.exe -m ede run --reconcile-csv 2027=exports\PY2027.csv
+```
+
+### Outputs
+
+Under `reports\weekly\<timestamp>\`, which is git-ignored and must stay on the corporate laptop:
+
+| File | Contents |
+|---|---|
+| `weekly_enrollment_dashboard.html` | Internal dashboard: KPIs, filters, platform chart, partner-by-issuer heatmap, searchable table, validation, Georgia Access Direct status |
+| `weekly_enrollment_report.xlsx` | Executive Summary, Issuer x Origination Platform, Platform x Issuer, Source Data, Validation Summary |
+| `issuers\<issuer>.html` and `.xlsx` | That issuer only. No other issuer's names or counts |
+| `source_data.json` | The same dataset the reports use |
+
+Snapshots are written once under `runtime\private\snapshots\PY<year>\` and are never overwritten. The console names the previous snapshot when one exists. Georgia Access Direct is printed as `NOT_VERIFIED`. It is not zero and it is not a subtraction from another total.
+
+Exit codes: `0` reports written, `1` extraction or CSV control failed, `2` configuration missing, `130` Ctrl+C. `python -m ede extract` is still pending and is not the weekly command.
 
 ## 6. Expected outputs
 
@@ -238,7 +305,7 @@ The console line `Breakdown widget scrolling ... horizontal effect X` answers wh
 | `... candidate element(s) rejected because they contain EDE Details` | A candidate element for the Breakdown also contained the EDE Details widget, so it was skipped to protect consumer data. This is expected behavior. If the Breakdown was not swept as a result, use `--interactive` and scroll the pivot manually. |
 | `TIME_LIMIT` in a widget sweep | The 240-second widget-scroll bound was reached. Raise `EDE_WIDGET_SCROLL_MAX_SECONDS` or lower `EDE_HSCROLL_MIN_WAIT_MS`. |
 | Discovery takes much longer than 3 minutes | Lower `EDE_WIDGET_MAX_SCROLL_CONTAINERS` to `2`, or set `EDE_WIDGET_SCROLL_ENABLED=false` temporarily to isolate the page-level scroll. |
-| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (279 tests). |
+| `Scrolling: ... in 0.x sec` | Waits are not taking effect. Confirm the current code is installed (292 tests). |
 | `events ignored after stop` greater than 0 | Requests were still arriving when observation ended. Raise `EDE_FINAL_OBSERVATION_MS` (e.g. 15000). |
 | `JAQL started/finished` very different | Queries were still running. Raise `EDE_SCROLL_MAX_WAIT_MS` / `EDE_FINAL_OBSERVATION_MS`. |
 | `scroll_mode mouse_wheel` | The dashboard scroll container could not be scrolled directly; use `--interactive`. |

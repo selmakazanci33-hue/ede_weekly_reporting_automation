@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from ede.extraction.plan_years import PlanYearError, parse_plan_years
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Same Sisense host the OE pipeline verified. The EDE dashboard must be on it.
@@ -125,6 +127,7 @@ class Settings:
     reports_dir: Path
     verified_dir: Path
     private_dir: Path
+    report_plan_years: tuple[int, ...] = ()
 
     @property
     def host(self) -> str:
@@ -263,6 +266,10 @@ def load_settings(
         raise ConfigurationError(f"EDE_LOG_FORMAT must be one of {sorted(LOG_FORMATS)}, got {log_format!r}")
 
     runtime = project_root / "runtime"
+    try:
+        report_plan_years = parse_plan_years(env.str("EDE_REPORT_PLAN_YEARS"))
+    except PlanYearError as exc:
+        raise ConfigurationError(f"EDE_REPORT_PLAN_YEARS: {exc}") from exc
     return Settings(
         base_url=base_url,
         email=env.str("SISENSE_EMAIL"),
@@ -317,4 +324,5 @@ def load_settings(
         reports_dir=env.path("REPORTS_DIR", project_root / "reports", project_root),
         verified_dir=runtime / "verified",
         private_dir=runtime / "private",
+        report_plan_years=report_plan_years,
     )

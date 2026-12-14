@@ -383,9 +383,14 @@ class PlanYearTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(PlanYearError):
                 parse_plan_years(bad)
 
-    def test_multi_year_configuration_is_not_active(self):
+    def test_plan_years_are_read_and_default_empty(self):
+        from ede.config import load_settings
+        from tests.fixtures.synthetic import DASHBOARD_URL
+
         config = (Path(__file__).resolve().parents[1] / "ede" / "config.py").read_text(encoding="utf-8")
-        self.assertNotIn("EDE_REPORT_PLAN_YEARS", config)
+        self.assertIn('env.str("EDE_REPORT_PLAN_YEARS")', config)
+        configured = load_settings(environ={"EDE_DASHBOARD_URL": DASHBOARD_URL}, project_root=Path(tempfile.mkdtemp()))
+        self.assertEqual(configured.report_plan_years, ())
 
 
 class SnapshotTests(unittest.TestCase):
